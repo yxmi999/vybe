@@ -14,7 +14,7 @@ import { pickCaptionEmojis } from "./caption-emojis";
 import type { Subtitle } from "./timeline";
 import { detectFacecamInVideo, facecamAvailable } from "./facecam";
 import { outputDims, fitSplitToFacecam, panelForGameplay, splitCropRect, splitSlots } from "./clip-filters";
-import { eq, and, lte, or, isNull } from "drizzle-orm";
+import { eq, and, lte, or, isNull, asc } from "drizzle-orm";
 import { getArchiveVods, getLiveStatus, parseTwitchLogin } from "./twitch-gql";
 import { scanTwitchVodHighlights } from "./twitch-highlights";
 import { lift } from "./chat-highlights";
@@ -418,15 +418,21 @@ async function quotaGate(pilot: AutoPilot) {
   return { ok: true as const, plan, remaining: quota.remaining };
 }
 
-export async function runOneAutoPilot(pilot: AutoPilot): Promise<RunResult> {
+// deadline (epoch ms): no new clip render starts after it, so one invocation
+// finishes (and saves its bookkeeping) inside the function's time limit.
+// Moments left over are picked up by the next run.
+export type RunOpts = { deadline?: number };
+const outOfTime = (opts: RunOpts) => opts.deadline != null && Date.now() > opts.deadline;
+
+export async function runOneAutoPilot(pilot: AutoPilot, opts: RunOpts = {}): Promise<RunResult> {
   if (pilot.platform !== "twitch") {
     return { pilotId: pilot.id, produced: 0, skipped: `platform ${pilot.platform} not supported yet` };
   }
-  return pilot.liveMode ? runLivePass(pilot) : runScheduledPass(pilot);
+  return pilot.liveMode ? runLivePass(pilot, opts) : runScheduledPass(pilot, opts);
 }
 
 // ── Scheduled: once per slot, clip the newest FINISHED stream ───────────────
-async function runScheduledPass(pilot: AutoPilot): Promise<RunResult> {
+async function runScheduledPass(pilot: AutoPilot, opts: RunOpts): Promise<RunResult> {
   const now = new Date();
   const result: RunResult = { pilotId: pilot.id, produced: 0 };
 
@@ -518,6 +524,7 @@ async function runScheduledPass(pilot: AutoPilot): Promise<RunResult> {
 
     let produced = 0;
     for (let i = 0; i < moments.length; i++) {
+      if (outOfTime(opts)) break;
       const m = moments[i];
       // How far this moment spikes above the VOD's normal chat level — an
       // absolute check, unlike confidence which is only relative to this batch.
@@ -565,7 +572,7 @@ async function runScheduledPass(pilot: AutoPilot): Promise<RunResult> {
 // genuine spikes against the RUNNING chat baseline of the whole broadcast so
 // far, and post/queue them right away. When the broadcast ends, one last pass
 // covers its tail. State resets when a new broadcast starts.
-async function runLivePass(pilot: AutoPilot): Promise<RunResult> {
+async function runLivePass(pilot: AutoPilot, opts: RunOpts): Promise<RunResult> {
   const now = new Date();
   const result: RunResult = { pilotId: pilot.id, produced: 0 };
   const next = new Date(now.getTime() + LIVE_POLL_MS).toISOString();
@@ -679,6 +686,7 @@ async function runLivePass(pilot: AutoPilot): Promise<RunResult> {
     if (picks.length > 0) {
       const ctx = await loadContext(pilot, login);
       for (const { m, l } of picks) {
+        if (outOfTime(opts)) break;
         try {
           await produceClip(ctx, {
             vodId: vod.uuid, vodTitle: vod.title, moment: m,
@@ -757,7 +765,11 @@ async function markRun(
 
 // ─── Cron entry: run all due pilots ──────────────────────────────────────────
 
-export async function runDueAutoPilots(limit = 3): Promise<RunResult[]> {
+// startBy: don't start another pilot after this (epoch ms); clipBy: the
+// per-clip deadline passed down. Pilots not reached stay due for next run.
+export async function runDueAutoPilots(
+  limit = 3, budget: { startBy?: number; clipBy?: number } = {},
+): Promise<RunResult[]> {
   // Ensure the table exists even on a fresh DB that hasn't hit /api/init yet.
   await client.execute("SELECT 1 FROM auto_pilots LIMIT 1").catch(() => {});
 
@@ -769,11 +781,14 @@ export async function runDueAutoPilots(limit = 3): Promise<RunResult[]> {
       eq(autoPilots.enabled, true),
       or(isNull(autoPilots.nextRunAt), lte(autoPilots.nextRunAt, nowIso)),
     ))
+    // Most overdue first, so a pilot skipped for time isn't starved.
+    .orderBy(asc(autoPilots.nextRunAt))
     .limit(limit);
 
   const results: RunResult[] = [];
   for (const pilot of due) {
-    results.push(await runOneAutoPilot(pilot));
+    if (budget.startBy != null && Date.now() > budget.startBy) break;
+    results.push(await runOneAutoPilot(pilot, { deadline: budget.clipBy }));
   }
   return results;
 }

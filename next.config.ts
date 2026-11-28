@@ -30,9 +30,13 @@ const nextConfig: NextConfig = {
   // the whole project; keep every server bundle (web and desktop) to what the
   // server needs — and never the developer's own clips, DB or env files.
   // Each Vercel deployment's functions count against Function Storage.
+  // These globs also match INSIDE traced packages: "./src/**" stripped
+  // node_modules/yt-dlp-exec/src (its main entry), so every route that
+  // imports it crashed on Vercel. Never list a folder name packages use for
+  // runtime code (src, lib, dist, scripts…).
   outputFileTracingExcludes: {
     "*": [
-      "./public/uploads/**", "./desktop/**", "./docs/**", "./scripts/**", "./src/**",
+      "./public/uploads/**", "./desktop/**", "./docs/**",
       "./*.md", "./vybe.db*", "./.env*", "./**/.env", "./.git/**", "./.claude/**",
       "./tsconfig.tsbuildinfo", "./package-lock.json",
     ],
