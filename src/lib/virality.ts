@@ -81,9 +81,18 @@ export const cutPlanSchema = viralitySchema.extend({
   endSec: z.number().describe("Seconds into the ANALYZED RANGE where the clip should END: right after the payoff/reaction lands (keep the laugh or punchline, cut the dead aftermath). Use the full length if the moment runs to the end."),
   title: z.string().describe("YouTube Shorts / TikTok title for this clip, 30-70 chars, about what actually happens (no hashtags, no quotes, at most one emoji, no 'You won't believe'). Use the streamer's name only if it adds recognition."),
   hookCaption: z.string().describe("Short on-video hook text shown over the first seconds, 8-36 chars, meme-literate reaction/setup — not a description. Empty string if the moment speaks for itself."),
+  postCaption: z.string().describe("Post description for TikTok/Shorts/Reels: 1-2 short sentences (max 180 chars) that make people want to watch, then 3-5 relevant hashtags at the end (#streamer #game style, no spammy #fyp chains). No quotes, at most two emoji."),
 });
 
-export type CutPlan = { endSec: number; title: string; hookCaption: string };
+export type CutPlan = { endSec: number; title: string; hookCaption: string; postCaption: string };
+
+// Voice for the AI-written caption / post text (Auto-Pilot "AI caption" setting).
+const TONE_GUIDE: Record<string, string> = {
+  hype: "HYPE — high energy, punchy, caps on the key word are fine, gaming/stream slang welcome.",
+  funny: "FUNNY — meme-literate, ironic, a joke about what happens; never cringe or forced.",
+  dramatic: "DRAMATIC — tension and stakes, cliffhanger phrasing that makes them watch to the end.",
+  chill: "CHILL — casual, understated, lowercase-friendly, like a friend sharing the clip.",
+};
 
 export type ViralityResult = {
   score: number;
@@ -129,8 +138,9 @@ export async function scoreClipVirality(input: {
   trimEnd?: number;
   includeAudio?: boolean;
   planCut?: boolean;
+  captionTone?: string;   // with planCut: voice for hookCaption / postCaption
 }): Promise<ViralityResult> {
-  const { videoUrl, clip, transcript = "", trimStart = 0, trimEnd = 0, includeAudio = false, planCut = false } = input;
+  const { videoUrl, clip, transcript = "", trimStart = 0, trimEnd = 0, includeAudio = false, planCut = false, captionTone } = input;
 
   let frames: TimedFrame[] = [];
   let audio: Buffer | null = null;
@@ -161,7 +171,9 @@ export async function scoreClipVirality(input: {
       const { object } = await generateObject({
         model: google(modelId),
         schema: planCut ? cutPlanSchema : viralitySchema,
-        system: buildSystem(clip),
+        system: buildSystem(clip) + (planCut
+          ? `\n\nWrite the hookCaption and postCaption in the language spoken in the clip.${captionTone && TONE_GUIDE[captionTone] ? ` Tone: ${TONE_GUIDE[captionTone]}` : ""}`
+          : ""),
         messages: [{
           role: "user",
           content: [
@@ -210,5 +222,7 @@ function readPlan(o: z.infer<typeof cutPlanSchema>, span: number): CutPlan {
     endSec: Number.isFinite(end) && end > 0 ? Math.min(end, span) : span,
     title: clean(o.title, 90),
     hookCaption: clean(o.hookCaption, 40),
+    // Hashtags are wanted here — only flatten newlines and trim quotes.
+    postCaption: String(o.postCaption ?? "").replace(/[\r\n]+/g, " ").replace(/^["'\s]+|["'\s]+$/g, "").trim().slice(0, 300),
   };
 }

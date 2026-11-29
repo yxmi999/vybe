@@ -627,33 +627,88 @@ export function isFontKey(v: unknown): v is FontKey {
   return typeof v === "string" && (FONT_KEYS as readonly string[]).includes(v);
 }
 
-// CapCut-style text styling shared by captions and subtitles.
+// A font beyond the bundled eight: one from the open font library
+// (Fontsource / Google Fonts, fetched by id — never by a user-supplied URL)
+// or one the user uploaded (resolved by row id, owner-checked at render).
+export type CustomFont =
+  | { kind: "lib"; id: string; weight: number; family: string }
+  | { kind: "user"; id: number; family: string };
+
+// CapCut-style text styling shared by captions and subtitles. Everything
+// after `template` is optional "advanced" styling — absent = the template's
+// classic look, so older saved projects render exactly as before.
 export type TextStyle = {
-  font: FontKey;
-  color: string;     // hex without '#', e.g. "FFFFFF"
+  font: FontKey;               // bundled font (also the fallback when customFont can't load)
+  color: string;               // hex without '#', e.g. "FFFFFF"
   template: "outline" | "box" | "shadow" | "pop";
+  customFont?: CustomFont;
+  outlineColor?: string;       // stroke / shadow colour (default black)
+  strokeWidth?: number;        // stroke thickness multiplier, 0–3 (default 1)
+  boxColor?: string;           // "box" template background (default black)
+  boxOpacity?: number;         // 0–100 (default 62)
+  uppercase?: boolean;         // ALL CAPS
 };
 export const DEFAULT_TEXT_STYLE: TextStyle = { font: "bold", color: "FFFFFF", template: "outline" };
+export const TEXT_TEMPLATES = ["outline", "box", "shadow", "pop"] as const;
+
+const hex6 = (v: unknown, d: string) => {
+  const h = String(v ?? "").replace(/[^0-9a-fA-F]/g, "").slice(0, 6).toUpperCase();
+  return h.length === 6 ? h : d;
+};
+const LIB_FONT_ID = /^[a-z0-9][a-z0-9-]{0,63}$/;
+
+/** Whitelist a client-supplied TextStyle (render input, presets, templates). */
+export function sanitizeTextStyle(v: unknown): TextStyle {
+  const o = (v && typeof v === "object" ? v : {}) as Record<string, unknown>;
+  const out: TextStyle = {
+    font: isFontKey(o.font) ? o.font : "bold",
+    color: hex6(o.color, "FFFFFF"),
+    template: (TEXT_TEMPLATES as readonly string[]).includes(String(o.template)) ? o.template as TextStyle["template"] : "outline",
+  };
+  const cf = o.customFont as Record<string, unknown> | undefined;
+  const family = typeof cf?.family === "string" ? cf.family.replace(/[^\p{L}\p{N} ._-]/gu, "").slice(0, 64) : "";
+  if (cf?.kind === "lib" && typeof cf.id === "string" && LIB_FONT_ID.test(cf.id) && family) {
+    const w = Math.round(Number(cf.weight) / 100) * 100;
+    out.customFont = { kind: "lib", id: cf.id, weight: w >= 100 && w <= 900 ? w : 400, family };
+  } else if (cf?.kind === "user" && Number.isInteger(cf.id) && (cf.id as number) > 0 && family) {
+    out.customFont = { kind: "user", id: cf.id as number, family };
+  }
+  if (o.outlineColor != null) out.outlineColor = hex6(o.outlineColor, "000000");
+  if (o.strokeWidth != null && Number.isFinite(Number(o.strokeWidth))) out.strokeWidth = Math.max(0, Math.min(3, Number(o.strokeWidth)));
+  if (o.boxColor != null) out.boxColor = hex6(o.boxColor, "000000");
+  if (o.boxOpacity != null && Number.isFinite(Number(o.boxOpacity))) out.boxOpacity = Math.max(0, Math.min(100, Math.round(Number(o.boxOpacity))));
+  if (o.uppercase === true) out.uppercase = true;
+  return out;
+}
+
+/** Apply the style's letter case to a piece of text. */
+export const styleCase = (text: string, style: TextStyle) => (style.uppercase ? text.toUpperCase() : text);
 
 // The styling portion of a drawtext filter (color + outline / box / shadow).
 export function styleDrawOptions(style: TextStyle, fontsize: number): string {
-  const color = (style.color || "FFFFFF").replace(/[^0-9a-fA-F]/g, "").slice(0, 6).padEnd(6, "F");
+  const color = hex6(style.color, "FFFFFF");
+  const line = `0x${hex6(style.outlineColor, "000000")}`;
+  const mul = style.strokeWidth ?? 1;
   // A crisp, fairly thin stroke + a soft offset shadow reads as "designed";
   // the old fontsize/12 stroke made every font look blobby.
   const bw = Math.max(2, Math.round(fontsize / 16));
   const sh = Math.max(1, Math.round(fontsize / 22));
   const base = `fontcolor=0x${color}`;
+  const stroke = (w: number) => (Math.round(w * mul) > 0 ? `:borderw=${Math.round(w * mul)}:bordercolor=${line}` : "");
   switch (style.template) {
-    case "box":
-      return `${base}:box=1:boxcolor=black@0.62:boxborderw=${Math.round(fontsize * 0.28)}`;
+    case "box": {
+      const op = ((style.boxOpacity ?? 62) / 100).toFixed(2);
+      return `${base}:box=1:boxcolor=0x${hex6(style.boxColor, "000000")}@${op}:boxborderw=${Math.round(fontsize * 0.28)}` +
+        (style.strokeWidth ? stroke(bw) : "");
+    }
     case "shadow":
-      return `${base}:shadowcolor=black@0.7:shadowx=${sh}:shadowy=${sh}`;
+      return `${base}:shadowcolor=${line}@0.7:shadowx=${sh}:shadowy=${sh}` + (style.strokeWidth ? stroke(bw) : "");
     case "pop":
       // Thicker stroke + hard drop shadow: the punchy meme/CapCut look.
-      return `${base}:borderw=${Math.round(bw * 1.6)}:bordercolor=black:shadowcolor=black@0.9:shadowx=${sh + 1}:shadowy=${sh + 2}`;
+      return `${base}${stroke(bw * 1.6)}:shadowcolor=${line}@0.9:shadowx=${sh + 1}:shadowy=${sh + 2}`;
     case "outline":
     default:
-      return `${base}:borderw=${bw}:bordercolor=black:shadowcolor=black@0.35:shadowx=0:shadowy=${sh}`;
+      return `${base}${stroke(bw)}:shadowcolor=${line}@0.35:shadowx=0:shadowy=${sh}`;
   }
 }
 
@@ -674,7 +729,7 @@ export function escapeDrawtext(text: string): string {
 
 // drawtext filter for a caption centered on (xPct, yPct). Server-only (needs a font).
 export function captionDrawtext(text: string, xPct: number, yPct: number, outH: number, fontPath: string, sizeMul = 1, style: TextStyle = DEFAULT_TEXT_STYLE): string {
-  const esc = escapeDrawtext(text);
+  const esc = escapeDrawtext(styleCase(text, style));
   const fontsize = Math.max(12, Math.round(((outH || 1920) / CAPTION_BASE_DIVISOR) * sizeMul));
   const cx = (Math.max(0, Math.min(100, xPct)) / 100).toFixed(4);
   const cy = (Math.max(0, Math.min(100, yPct)) / 100).toFixed(4);

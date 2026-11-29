@@ -6,6 +6,7 @@ export type Pilot = {
   cadence: string; days: string | null; postTimes: string | null; clipsPerRun: number;
   minConfidence: number; autoPost: boolean; lastRunAt: string | null; nextRunAt: string | null; lastError: string | null;
   template: string | null; stats?: PilotStats;
+  source?: string | null; clipWindow?: number | null;
   liveMode?: boolean | null; liveState?: string | null; liveClips?: number | null; liveVodId?: string | null;
 };
 export type Account = { id: number; platform: string; username: string };

@@ -37,6 +37,15 @@ export async function PATCH(req: NextRequest, { params }: { params: Promise<{ id
     patch.liveBaseline = null; patch.liveSamples = 0; patch.liveState = null;
     patch.liveScoreRef = null; patch.liveWindows = 0;
   }
+  if (body.source === "vods" || body.source === "top_clips") {
+    if (body.source !== (pilot.source ?? "vods")) {
+      patch.source = body.source;
+      patch.nextRunAt = new Date(Date.now() + 60_000).toISOString();
+    }
+    // Top clips is its own mode — never combined with Live mode.
+    if (body.source === "top_clips" && pilot.liveMode) patch.liveMode = false;
+  }
+  if (body.clipWindow != null) patch.clipWindow = Number(body.clipWindow) === 7 ? 7 : 1;
   if (typeof body.channel === "string" && body.channel.trim()) patch.channel = body.channel.trim();
   if (body.minConfidence != null) patch.minConfidence = Math.max(0, Math.min(100, Number(body.minConfidence) || 0));
   if (body.clipsPerRun != null) {

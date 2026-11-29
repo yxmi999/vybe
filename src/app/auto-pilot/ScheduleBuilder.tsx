@@ -9,7 +9,7 @@ import { useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import {
   Loader2, X, Plus, Check, Sparkles, ShieldAlert, AlertCircle, ChevronDown, Wand2, Copy,
-  Tv, CalendarClock, Palette, Send, Type as TypeIcon, LayoutGrid, Eye, DollarSign, Radio,
+  Tv, CalendarClock, Palette, Send, Type as TypeIcon, LayoutGrid, Eye, DollarSign, Radio, Trophy, Move,
 } from "lucide-react";
 import { formatDistanceToNow } from "date-fns";
 import Worker from "@/components/icons/Worker";
@@ -17,7 +17,9 @@ import {
   FONT_KEYS, TEXT_FONTS, COLOR_FILTERS, COLOR_FILTER_KEYS, ASPECTS, outputDims, defaultSplit, WATERMARK,
   type AspectKey, type ColorFilterKey, type SplitConfig, type TextStyle,
 } from "@/lib/clip-filters";
-import { DEFAULT_SUBTITLES, parsePilotTemplate, type PilotSubtitles, type PilotTemplate } from "@/lib/auto-pilot-template";
+import {
+  DEFAULT_SUBTITLES, CAPTION_TONES, parsePilotTemplate, type CaptionTone, type PilotSubtitles, type PilotTemplate,
+} from "@/lib/auto-pilot-template";
 import { useStyles, CopyStyleModal, StyleThumb, type StyleOption } from "@/app/clips/StyleStudio";
 import { fontCss, textStyleCss } from "@/app/clips/editor-ui";
 import { SplitStage, SplitControls } from "@/app/clips/SplitScreen";
@@ -33,6 +35,11 @@ const chip = (on: boolean) => cn(
   "rounded-lg text-xs font-medium border transition-colors",
   on ? "bg-violet-600/15 border-violet-500/40 text-white" : "border-white/[0.08] text-white/50 hover:text-white/80 hover:border-white/[0.15]",
 );
+const TONE_EMOJI: Record<CaptionTone, string> = { hype: "🔥", funny: "😂", dramatic: "😳", chill: "😌" };
+// What an AI caption in each tone reads like (preview only — real ones are per clip).
+const TONE_SAMPLE: Record<CaptionTone, string> = {
+  hype: "HE ACTUALLY HIT THAT 😱", funny: "chat was not ready for this", dramatic: "wait for the ending…", chill: "ok this one was clean",
+};
 const COLORS = ["FFFFFF", "FFE000", "000000", "FF3B30", "34C759", "32ADE6", "FF2D92", "AF7BFF"];
 const ASPECT_CHOICES: AspectKey[] = ["9:16", "1:1", "4:5", "16:9", "original"];
 const SUB_STYLES: { k: PilotSubtitles["style"]; label: string; hint: string }[] = [
@@ -255,10 +262,18 @@ export default function ScheduleBuilder({ ytAccounts, campaigns, maxClipsPerRun,
   const [clipsPerRun, setClipsPerRun] = useState(editPilot?.clipsPerRun ?? Math.min(3, maxClipsPerRun));
   const ch = useChannel(channel);
   const watermark = useWatermark();
-  const thumb = ch.info?.vods[0]?.thumbnail ?? "";
+  // Frame to preview / frame the split on: one of their recent streams.
+  const frames = (ch.info?.vods ?? []).slice(0, 4).map((v) => v.thumbnail).filter(Boolean);
+  const [frameIdx, setFrameIdx] = useState(0);
+  const thumb = frames[frameIdx] ?? frames[0] ?? "";
 
-  // 2 · Schedule — or Live mode (clip while they stream)
-  const [liveMode, setLiveMode] = useState(!!editPilot?.liveMode);
+  // 2 · Schedule — what to clip: new streams (after they end), live, or the
+  // channel's most-viewed Twitch clips of the last 24h / 7 days.
+  type Mode = "vods" | "live" | "top_clips";
+  const [mode, setMode] = useState<Mode>(
+    editPilot?.source === "top_clips" ? "top_clips" : editPilot?.liveMode ? "live" : "vods");
+  const liveMode = mode === "live";
+  const [clipWindow, setClipWindow] = useState<1 | 7>(editPilot?.clipWindow === 7 ? 7 : 1);
   const [cadence, setCadence] = useState<"daily" | "weekly" | "specific_days">((editPilot?.cadence as "daily") ?? "daily");
   const [days, setDays] = useState<number[]>(parseJson(editPilot?.days, [1, 3, 5]));
   const [postTimes, setPostTimes] = useState<string[]>(parseJson(editPilot?.postTimes, ["18:00"]));
@@ -272,8 +287,15 @@ export default function ScheduleBuilder({ ytAccounts, campaigns, maxClipsPerRun,
   const [split, setSplit] = useState<SplitConfig>(tpl.split ?? defaultSplit("facecam"));
   // New pilots default to auto facecam — streamers move/resize their cams.
   const [autoFacecam, setAutoFacecam] = useState(isEdit ? !!tpl.autoFacecam : true);
+  const [showFallbackFrame, setShowFallbackFrame] = useState(false);
   const [subtitles, setSubtitles] = useState<PilotSubtitles>(tpl.subtitles ?? { ...DEFAULT_SUBTITLES, enabled: !isEdit });
   const [caption, setCaption] = useState(tpl.caption ?? "");
+  // Caption on the video: AI per clip (default, as before) / fixed text / none.
+  const [captionMode, setCaptionMode] = useState<"ai" | "custom" | "none">(
+    tpl.caption ? "custom" : tpl.aiCaption === "off" ? "none" : "ai");
+  const [aiCaptionSpan, setAiCaptionSpan] = useState<"hook" | "full">(tpl.aiCaption === "full" ? "full" : "hook");
+  const [captionTone, setCaptionTone] = useState<CaptionTone>(tpl.captionTone ?? "hype");
+  const [aiPostCaption, setAiPostCaption] = useState(isEdit ? !!tpl.aiPostCaption : true);
   const [textStyle, setTextStyle] = useState<TextStyle>(tpl.textStyle ?? { font: "bold", color: "FFFFFF", template: "outline" });
   const [showGrade, setShowGrade] = useState(false);
   const [colorFilter, setColorFilter] = useState<ColorFilterKey>(tpl.colorFilter ?? "none");
@@ -318,7 +340,10 @@ export default function ScheduleBuilder({ ytAccounts, campaigns, maxClipsPerRun,
     setSaving(true);
     const template: PilotTemplate = { cropAspect: aspect, cropFill: fillEff, textStyle };
     if (fillEff === "split") { template.split = split; if (autoFacecam) template.autoFacecam = true; }
-    if (caption.trim()) template.caption = caption.trim();
+    if (captionMode === "custom" && caption.trim()) template.caption = caption.trim();
+    template.aiCaption = captionMode === "ai" ? aiCaptionSpan : "off";
+    template.captionTone = captionTone;
+    if (aiPostCaption) template.aiPostCaption = true;
     if (subtitles.enabled) template.subtitles = subtitles;
     if (colorFilter !== "none") template.colorFilter = colorFilter;
     if (brightness) template.brightness = brightness;
@@ -334,6 +359,7 @@ export default function ScheduleBuilder({ ytAccounts, campaigns, maxClipsPerRun,
     const payload = {
       platform: "twitch", channel: channel.trim(), targetAccountId,
       cadence, days, postTimes, clipsPerRun, autoPost, minConfidence: autoPost ? minConfidence : 0, template, liveMode,
+      source: mode === "top_clips" ? "top_clips" : "vods", clipWindow,
       // Post times are the user's local clock; the server converts from this zone.
       timezone: Intl.DateTimeFormat().resolvedOptions().timeZone,
     };
@@ -394,29 +420,45 @@ export default function ScheduleBuilder({ ytAccounts, campaigns, maxClipsPerRun,
               )}
               {ch.state === "error" && <p className="mt-1.5 text-[11px] text-amber-300/80 flex items-center gap-1"><AlertCircle size={11} /> {ch.error}</p>}
             </div>
-            <Range label="Clips per stream" value={clipsPerRun} min={1} max={maxClipsPerRun} onChange={setClipsPerRun}
+            <Range label={mode === "top_clips" ? "Clips per run" : "Clips per stream"} value={clipsPerRun} min={1} max={maxClipsPerRun} onChange={setClipsPerRun}
               format={(v) => `${v} clip${v === 1 ? "" : "s"} · max ${maxClipsPerRun} on your plan`} />
           </Step>
 
           {/* 2 · Schedule */}
           <Step n={2} icon={CalendarClock} title="When to clip"
             hint={liveMode ? "While they're live — new moments are clipped every ~10 minutes." : scheduleText(cadence, days, postTimes)}>
-            <div className="grid sm:grid-cols-2 gap-2" role="radiogroup" aria-label="Clipping mode">
+            <div className="grid sm:grid-cols-3 gap-2" role="radiogroup" aria-label="Clipping mode">
               {([
-                [false, CalendarClock, "After the stream", "Clips the finished stream on your schedule."],
-                [true, Radio, "Live mode", "Clips while they're live, ~10–25 min after each moment."],
-              ] as const).map(([v, Icon, title, desc]) => (
-                <button key={String(v)} type="button" role="radio" aria-checked={liveMode === v} onClick={() => setLiveMode(v)}
+                ["vods", CalendarClock, "After the stream", "Finds chat spikes in each finished stream.", "text-violet-300"],
+                ["top_clips", Trophy, "Best clips", "Their most-viewed Twitch clips of the last 24h or 7 days.", "text-amber-300"],
+                ["live", Radio, "Live mode", "Clips while they're live, ~10–25 min after each moment.", "text-red-400"],
+              ] as const).map(([v, Icon, title, desc, tone]) => (
+                <button key={v} type="button" role="radio" aria-checked={mode === v} onClick={() => setMode(v)}
                   className={cn("rounded-xl border p-3 text-left transition-colors",
-                    liveMode === v ? "border-violet-500/50 bg-violet-600/10" : "border-white/[0.07] hover:border-white/[0.15]")}>
+                    mode === v ? "border-violet-500/50 bg-violet-600/10" : "border-white/[0.07] hover:border-white/[0.15]")}>
                   <span className="flex items-center gap-2 text-[13px] font-semibold text-white/85">
-                    <Icon size={14} className={v ? "text-red-400" : "text-violet-300"} /> {title}
-                    {v && <span className="text-[9px] font-bold uppercase tracking-wider rounded px-1 py-px bg-red-500/15 text-red-300 border border-red-500/25">New</span>}
+                    <Icon size={14} className={tone} /> {title}
                   </span>
                   <span className="block text-[11px] text-white/35 mt-0.5">{desc}</span>
                 </button>
               ))}
             </div>
+            {mode === "top_clips" && (
+              <div className="rounded-xl border border-amber-500/15 bg-amber-500/[0.03] p-3 space-y-2.5">
+                <div className="grid grid-cols-2 gap-1.5" role="radiogroup" aria-label="Clips from">
+                  {([[1, "Last 24 hours"], [7, "Last 7 days"]] as const).map(([v, l]) => (
+                    <button key={v} type="button" role="radio" aria-checked={clipWindow === v} onClick={() => setClipWindow(v)}
+                      className={cn(chip(clipWindow === v), "py-2")}>{l}</button>
+                  ))}
+                </div>
+                <p className="text-[11px] text-white/45 leading-relaxed">
+                  Each run takes the <span className="text-white/70 font-medium">{clipsPerRun}</span> most-viewed clip{clipsPerRun === 1 ? "" : "s"} viewers made
+                  in the {clipWindow === 1 ? "last 24 hours" : "last 7 days"}, re-cuts each from the stream with room for a proper hook and payoff,
+                  then edits it in your look. A clip or moment is never used twice.
+                </p>
+                <p className="text-[11px] text-white/30">Needs the streamer&apos;s VODs to be public — clips are re-cut from the VOD in full quality.</p>
+              </div>
+            )}
             {liveMode ? (
               <div className="rounded-xl border border-red-500/15 bg-red-500/[0.03] p-3 space-y-1.5 text-[11px] text-white/45 leading-relaxed">
                 <p className="flex items-start gap-1.5"><Radio size={12} className="text-red-400 mt-px flex-shrink-0" />
@@ -538,12 +580,35 @@ export default function ScheduleBuilder({ ytAccounts, campaigns, maxClipsPerRun,
               <div className="rounded-xl border border-white/[0.06] bg-black/20 p-3">
                 <div className="mb-3">
                   <Toggle on={autoFacecam} onChange={setAutoFacecam} label="Auto-detect the facecam on every clip"
-                    hint="AI finds the webcam in each clip and frames Screen 1 on it — even if they move it." />
+                    hint={autoFacecam
+                      ? "AI finds the webcam in each clip and frames Screen 1 on it — even if they move it."
+                      : "Off — every clip uses the framing you set below."} />
                 </div>
-                {thumb ? (
-                  <SplitThumbControls thumb={thumb} split={split} onChange={setSplit} aspect={aspect} />
+                {autoFacecam ? (
+                  <>
+                    <button type="button" onClick={() => setShowFallbackFrame((v) => !v)} aria-expanded={showFallbackFrame}
+                      className="w-full flex items-center justify-between rounded-lg px-1 py-1 text-[12px] font-medium text-white/55 hover:text-white/85">
+                      <span className="flex items-center gap-1.5"><Move size={12} className="text-violet-400" /> Layout & fallback framing</span>
+                      <ChevronDown size={14} className={cn("text-white/30 transition-transform", showFallbackFrame && "rotate-180")} />
+                    </button>
+                    {showFallbackFrame && (
+                      <div className="mt-2 space-y-2">
+                        <p className="text-[11px] text-white/35">Pick the layout here. This framing is only used when detection can&apos;t find a facecam in a clip.</p>
+                        <FramePicker frames={frames} idx={frameIdx} onPick={setFrameIdx} />
+                        <SplitThumbControls thumb={thumb} split={split} onChange={setSplit} aspect={aspect} />
+                      </div>
+                    )}
+                  </>
                 ) : (
-                  <p className="text-[11px] text-white/35">Enter a channel above to frame the screens on their stream.</p>
+                  <div className="space-y-2">
+                    <p className="text-[12px] font-semibold text-white/80 flex items-center gap-1.5"><Move size={12} className="text-violet-400" /> Frame the screens yourself</p>
+                    <p className="text-[11px] text-white/40 leading-relaxed">
+                      Drag each numbered box over what that screen should show (box 1 on the facecam, box 2 on the game) and drag a corner to resize.
+                      You can also drag inside the preview.
+                    </p>
+                    <FramePicker frames={frames} idx={frameIdx} onPick={setFrameIdx} />
+                    <SplitThumbControls thumb={thumb} split={split} onChange={setSplit} aspect={aspect} />
+                  </div>
                 )}
               </div>
             )}
@@ -614,9 +679,55 @@ export default function ScheduleBuilder({ ytAccounts, campaigns, maxClipsPerRun,
                 </div>
               </div>
             </div>
-            <div>
-              <Label>Hook caption <span className="text-white/25 font-normal">· optional, on every clip</span></Label>
-              <input value={caption} onChange={(e) => setCaption(e.target.value)} maxLength={120} placeholder="e.g. HE DID NOT JUST DO THAT 😭" className={inputCls} />
+            {/* On-video caption: AI per clip, the user's fixed text, or none */}
+            <div className="rounded-xl border border-white/[0.06] p-3 space-y-3">
+              <div>
+                <Label>Caption on the video</Label>
+                <div className="grid grid-cols-3 gap-1.5" role="radiogroup" aria-label="Caption on the video">
+                  {([
+                    ["ai", "AI caption", "Written per clip"],
+                    ["custom", "My text", "Same on every clip"],
+                    ["none", "None", "No caption"],
+                  ] as const).map(([v, l, sub]) => (
+                    <button key={v} type="button" role="radio" aria-checked={captionMode === v} onClick={() => setCaptionMode(v)}
+                      className={cn(chip(captionMode === v), "py-2")}>
+                      <span className="flex items-center justify-center gap-1">{v === "ai" && <Sparkles size={11} />}{l}</span>
+                      <span className="block text-[9px] opacity-60">{sub}</span>
+                    </button>
+                  ))}
+                </div>
+              </div>
+              {captionMode === "ai" && (
+                <>
+                  <p className="text-[11px] text-white/40 leading-relaxed -mt-1">
+                    AI watches and listens to each clip and writes a short caption for that exact moment, in the language spoken.
+                  </p>
+                  <div>
+                    <Label>Show it</Label>
+                    <div className="grid grid-cols-2 gap-1.5">
+                      {([["hook", "First 3 seconds", "Hook that stops the scroll"], ["full", "Whole clip", "Stays on as a title"]] as const).map(([v, l, sub]) => (
+                        <button key={v} type="button" onClick={() => setAiCaptionSpan(v)} aria-pressed={aiCaptionSpan === v} className={cn(chip(aiCaptionSpan === v), "py-2")}>
+                          {l}<span className="block text-[9px] opacity-60">{sub}</span>
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                </>
+              )}
+              {captionMode === "custom" && (
+                <input value={caption} onChange={(e) => setCaption(e.target.value)} maxLength={120} placeholder="e.g. HE DID NOT JUST DO THAT 😭" className={inputCls} aria-label="Caption text" />
+              )}
+              {(captionMode === "ai" || aiPostCaption) && (
+                <div>
+                  <Label>AI tone</Label>
+                  <div className="grid grid-cols-4 gap-1.5">
+                    {CAPTION_TONES.map((t) => (
+                      <button key={t} type="button" onClick={() => setCaptionTone(t)} aria-pressed={captionTone === t}
+                        className={cn(chip(captionTone === t), "py-1.5 capitalize")}>{TONE_EMOJI[t]} {t}</button>
+                    ))}
+                  </div>
+                </div>
+              )}
             </div>
 
             {/* Grade & polish */}
@@ -682,6 +793,11 @@ export default function ScheduleBuilder({ ytAccounts, campaigns, maxClipsPerRun,
               </div>
             </div>
 
+            <Toggle on={aiPostCaption} onChange={setAiPostCaption} label="AI post caption"
+              hint={aiPostCaption
+                ? `AI writes each post's description with hashtags (${captionTone} tone). A credit to the streamer is always added.`
+                : "Off — the description is the clip title plus a credit to the streamer."} />
+
             <div className="grid sm:grid-cols-2 gap-2" role="radiogroup" aria-label="Posting mode">
               {([
                 [false, Eye, "Review first", "Clips wait in your review queue. Recommended."],
@@ -716,15 +832,18 @@ export default function ScheduleBuilder({ ytAccounts, campaigns, maxClipsPerRun,
           <div className="rounded-2xl border border-white/[0.07] bg-d0c p-4">
             <p className="text-[10px] uppercase tracking-wider font-semibold text-white/35 mb-3 flex items-center gap-1.5"><Eye size={11} /> Live preview</p>
             <LivePreview thumb={thumb} aspect={aspect} fill={fillEff} split={split} onSplit={setSplit}
-              caption={caption} textStyle={textStyle} subtitles={subtitles} filterCss={filterCss}
+              caption={captionMode === "custom" ? caption.trim() : captionMode === "ai" ? TONE_SAMPLE[captionTone] : ""} textStyle={textStyle} subtitles={subtitles} filterCss={filterCss}
               styleName={activeStyle?.name ?? null} watermark={watermark} />
             <div className="mt-4 flex flex-wrap gap-1.5 justify-center">
               {[
                 liveMode ? "Live mode" : scheduleText(cadence, days, postTimes),
-                `${clipsPerRun} clip${clipsPerRun === 1 ? "" : "s"} / stream`,
+                ...(mode === "top_clips" ? [`Best clips · ${clipWindow === 1 ? "24h" : "7 days"}`] : []),
+                `${clipsPerRun} clip${clipsPerRun === 1 ? "" : "s"} / ${mode === "top_clips" ? "run" : "stream"}`,
                 autoPost ? `Auto-post ≥${minConfidence}%` : "Review first",
                 ...(subtitles.enabled ? [`${SUB_STYLES.find((s) => s.k === subtitles.style)?.label} subtitles`] : []),
                 ...(fillEff === "split" ? ["Split screen"] : []),
+                ...(captionMode === "ai" ? [`AI caption · ${captionTone}`] : []),
+                ...(aiPostCaption ? ["AI post text"] : []),
               ].map((t) => (
                 <span key={t} className="rounded-full bg-white/[0.05] border border-white/[0.07] px-2 py-0.5 text-[10px] text-white/55">{t}</span>
               ))}
@@ -758,10 +877,34 @@ function SplitThumbControls({ thumb, split, onChange, aspect }: {
   return (
     <>
       {/* eslint-disable-next-line @next/next/no-img-element */}
-      <img ref={imgRef} src={thumb} alt="" className="hidden" />
+      {thumb && <img key={thumb} ref={imgRef} src={thumb} alt="" className="hidden" />}
       <SplitControls videoRef={imgRef} mediaEls={{ current: {} }} split={split} onChange={onChange}
-        srcW={1280} srcH={720} outW={out.w} outH={out.h} allowMedia={false} frameUrl={thumb} />
-      <p className="mt-2 text-[10px] text-white/30 flex items-center gap-1"><TypeIcon size={10} /> Framed on their latest stream — streamers keep their facecam in the same spot, so it carries over to new streams.</p>
+        srcW={1280} srcH={720} outW={out.w} outH={out.h} allowMedia={false} frameUrl={thumb || undefined} />
+      <p className="mt-2 text-[10px] text-white/30 flex items-center gap-1"><TypeIcon size={10} />
+        {thumb
+          ? "Framed on one of their streams. Streamers keep their facecam in the same spot, so it carries over to new clips."
+          : "Enter a channel above to see their stream behind the boxes."}
+      </p>
     </>
+  );
+}
+
+// Which recent stream to frame on: layouts can differ between games/segments.
+function FramePicker({ frames, idx, onPick }: { frames: string[]; idx: number; onPick: (i: number) => void }) {
+  if (frames.length < 2) return null;
+  return (
+    <div>
+      <span className="text-[11px] text-white/40">Frame on</span>
+      <div className="mt-1 flex gap-1.5">
+        {frames.map((f, i) => (
+          <button key={f} type="button" onClick={() => onPick(i)} aria-pressed={idx === i} aria-label={`Stream ${i + 1}`}
+            className={cn("relative w-16 aspect-video rounded-md overflow-hidden border-2 transition-colors",
+              idx === i ? "border-violet-500" : "border-transparent opacity-60 hover:opacity-100")}>
+            {/* eslint-disable-next-line @next/next/no-img-element */}
+            <img src={f} alt="" className="absolute inset-0 w-full h-full object-cover" />
+          </button>
+        ))}
+      </div>
+    </div>
   );
 }

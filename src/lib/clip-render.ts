@@ -17,8 +17,9 @@ import {
   COLOR_FILTERS, COLOR_FILTER_KEYS, type ColorFilterKey,
   EFFECTS, EFFECT_KEYS, type EffectSegment, type VolumeKeyframe,
   type SplitConfig, sanitizeSplit,
-  TEXT_FONTS, BRAND_FONTS, watermarkGraph, isFontKey, fontfileOpt,
+  TEXT_FONTS, BRAND_FONTS, watermarkGraph, fontfileOpt, sanitizeTextStyle, styleCase,
 } from "./clip-filters";
+import { resolveCustomFont, type ResolvedFont } from "./fonts";
 import { buildAss, type SubtitleStyle } from "./ass-subtitles";
 import { sanitizeSubtitleLook, type SubtitleLook } from "./subtitle-look";
 import { withRenderSlot } from "./render-gate";
@@ -182,7 +183,7 @@ export function chunkSubtitle(s: Subtitle, maxChars: number): Subtitle[] {
 // pass 1.
 function subtitleFilters(
   subs: Subtitle[], trimStart: number, trimEnd: number, outH: number, fontPath: string, style: TextStyle,
-  speed = 1, posX = 50, posY = 88, sizeMul = 1, outW = 0,
+  speed = 1, posX = 50, posY = 88, sizeMul = 1, outW = 0, latinFont = "",
 ): string[] {
   if (!fontPath || !subs?.length) return [];
   const span = Math.max(0.1, (trimEnd - trimStart) / speed);
@@ -200,13 +201,13 @@ function subtitleFilters(
   const xPos = `(w*${(posX / 100).toFixed(4)})-text_w/2`;
   const yPos = `(h*${(posY / 100).toFixed(4)})-text_h/2`;
   const opts = styleDrawOptions(style, fontsize);
-  const latin = styleFont(style);
+  const latin = latinFont || styleFont(style);
   const out: string[] = [];
   for (const s of subs) {
     const st = Math.max(0, (s.start - trimStart) / speed);
     const en = Math.min(span, (s.end - trimStart) / speed);
     if (en <= st) continue;
-    const esc = escapeDrawtext(s.text.replace(/\s+/g, " ").trim());
+    const esc = escapeDrawtext(styleCase(s.text.replace(/\s+/g, " ").trim(), style));
     if (!esc) continue;
     const font = fontfileOpt(fontForText(s.text, latin)); // CJK-aware
     out.push(
@@ -227,6 +228,7 @@ export interface FfmpegArgs {
   caption: string;
   captionX: number; captionY: number; captionSize: number;
   textStyle: TextStyle;
+  customFont?: ResolvedFont | null;  // the style's library/uploaded font, resolved to a local file
   aspect: AspectKey;
   cropX: number;
   cropKeys: CropKeyframe[];
@@ -335,7 +337,7 @@ export function runFfmpeg(args: FfmpegArgs): Promise<void> {
 async function runFfmpegNow(args: FfmpegArgs): Promise<void> {
   const {
     inputPath, outputPath, srcW, srcH, fps, trimStart, trimEnd, duration,
-    caption, captionX, captionY, captionSize, textStyle, aspect, cropX, cropKeys, cropSmooth, zoom, zoomKeys, zoomSmooth, blurFill,
+    caption, captionX, captionY, captionSize, textStyle, customFont, aspect, cropX, cropKeys, cropSmooth, zoom, zoomKeys, zoomSmooth, blurFill,
     introText, outroText, subtitles, subtitleStyle, subtitleHighlight, subtitleX, subtitleY, subtitleSize, subtitleLook, musicPath, musicVolume, musicDuration, videoVolume, speed, brightness, contrast, videoPitch,
     saturation, colorFilter, mirror, fadeIn, fadeOut,
     vignette, effects, volumeKeys, loudnorm, captionStart, captionEnd, assets,
@@ -358,6 +360,7 @@ async function runFfmpegNow(args: FfmpegArgs): Promise<void> {
   const mtrim = musicDuration > 0 ? `atrim=0:${musicDuration.toFixed(3)},` : "";
 
   const fontPath  = getFontPath();
+  const textFont  = customFont?.path || styleFont(textStyle);
   const id        = Date.now();
   const tmpDir    = os.tmpdir();
   const hasIntro  = !!introText;
@@ -403,7 +406,7 @@ async function runFfmpegNow(args: FfmpegArgs): Promise<void> {
   if (animatedSubs) {
     assPath = path.join(tmpDir, `vybe-sub-${id}.ass`);
     tempFiles.push(assPath);
-    const assFont = assFontFor(textStyle);
+    const assFont = customFont ?? assFontFor(textStyle);
     await writeFile(
       assPath,
       buildAss({
@@ -432,11 +435,11 @@ async function runFfmpegNow(args: FfmpegArgs): Promise<void> {
   // These sit after setpts in the chain, so their windows scale by speed.
   const textFilters: string[] = [];
   if (caption && fontPath) {
-    textFilters.push(captionWindow(captionDrawtext(caption, captionX, captionY, outH, fontForText(caption, styleFont(textStyle)), captionSize, textStyle), speed));
+    textFilters.push(captionWindow(captionDrawtext(caption, captionX, captionY, outH, fontForText(caption, textFont), captionSize, textStyle), speed));
   }
   // Subtitles: libass for animated styles, else timed drawtext per segment.
   if (assFilter) textFilters.push(assFilter);
-  else textFilters.push(...subtitleFilters(subtitles, trimStart, trimEnd, outH, fontPath, textStyle, speed, subtitleX, subtitleY, subtitleSize, outW));
+  else textFilters.push(...subtitleFilters(subtitles, trimStart, trimEnd, outH, fontPath, textStyle, speed, subtitleX, subtitleY, subtitleSize, outW, textFont));
   // Brand watermark on top of everything (free tier).
   if (watermark && hasWatermarkAssets()) textFilters.push(watermarkGraph(outW, outH, bundled(BRAND_FONTS.bold)));
   const vAll = [...vFilters, ...textFilters];
@@ -590,10 +593,10 @@ async function runFfmpegNow(args: FfmpegArgs): Promise<void> {
     const post: string[] = [];
     if (vignette) post.push("vignette=PI/4");
     if (mirror) post.push("hflip");
-    if (caption && fontPath) post.push(captionWindow(captionDrawtext(caption, captionX, captionY, outH, fontForText(caption, styleFont(textStyle)), captionSize, textStyle)));
+    if (caption && fontPath) post.push(captionWindow(captionDrawtext(caption, captionX, captionY, outH, fontForText(caption, textFont), captionSize, textStyle)));
     // Classic subtitles burn pre-speed here; animated (libass) go in after setpts
     // below so their ASS times match the sped-up output timeline.
-    if (!animatedSubs) post.push(...subtitleFilters(subtitles, trimStart, trimEnd, outH, fontPath, textStyle, 1, subtitleX, subtitleY, subtitleSize, outW));
+    if (!animatedSubs) post.push(...subtitleFilters(subtitles, trimStart, trimEnd, outH, fontPath, textStyle, 1, subtitleX, subtitleY, subtitleSize, outW, textFont));
     if (watermark && hasWatermarkAssets()) post.push(watermarkGraph(outW, outH, bundled(BRAND_FONTS.bold)));
     if (speed !== 1) post.push(`setpts=PTS/${speed}`);
     if (fadeIn > 0) post.push(`fade=t=in:st=0:d=${fadeIn.toFixed(2)}`);
@@ -956,6 +959,7 @@ export async function renderClip(input: RenderClipInput): Promise<{ url: string 
         duration: 0,
         ...(typeof c.volume === "number" && isFinite(c.volume) ? { volume: Math.max(0, Math.min(200, c.volume)) } : {}),
       }));
+    const cleanStyle = sanitizeTextStyle(textStyle);
     const effectiveClips: Clip[] = relayoutClips(
       validClips.length > 0 ? validClips : [{ id: "legacy", sourceStart: trimStart, sourceEnd: effectiveTrimEnd, timelineStart: 0, duration: 0 }],
     );
@@ -969,11 +973,8 @@ export async function renderClip(input: RenderClipInput): Promise<{ url: string 
       // no `clips` at all.
       clips: effectiveClips,
       caption, captionX, captionY, captionSize,
-      textStyle: {
-        font: isFontKey(textStyle?.font) ? textStyle.font : "bold",
-        color: String(textStyle?.color ?? "FFFFFF"),
-        template: (textStyle?.template ?? "outline"),
-      } as TextStyle,
+      textStyle: cleanStyle,
+      customFont: await resolveCustomFont(cleanStyle.customFont, userId),
       aspect, cropX, cropKeys: cropKeys as CropKeyframe[], cropSmooth,
       zoom, zoomKeys: zoomKeys as ZoomKeyframe[], zoomSmooth,
       blurFill: cropFill === "blur" && aspect !== "original",

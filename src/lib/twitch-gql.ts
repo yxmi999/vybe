@@ -74,6 +74,7 @@ export type TopClip = {
   duration: number;
   creator_name: string;
   vod_offset: number | null;
+  vod_id: string | null;     // source VOD (null once the VOD is deleted/expired)
 };
 
 type ClipsQuery = {
@@ -95,6 +96,7 @@ type ClipsQuery = {
             durationSeconds?: number;
             thumbnailURL?: string;
             videoOffsetSeconds?: number | null;
+            video?: { id?: string } | null;
             curator?: { displayName?: string; login?: string };
           };
         }[];
@@ -123,6 +125,7 @@ export async function getTopClips(login: string, days: number, limit: number) {
           edges { node {
             id slug url title viewCount createdAt durationSeconds
             thumbnailURL videoOffsetSeconds
+            video { id }
             curator { displayName login }
           } }
         }
@@ -144,6 +147,7 @@ export async function getTopClips(login: string, days: number, limit: number) {
       duration: n.durationSeconds ?? 0,
       creator_name: n.curator?.displayName ?? n.curator?.login ?? "Unknown",
       vod_offset: n.videoOffsetSeconds ?? null,
+      vod_id: n.video?.id ?? null,
     }));
   return {
     channel: {

@@ -164,6 +164,28 @@ export async function migrate() {
 
     CREATE INDEX IF NOT EXISTS idx_clip_styles_user ON clip_styles(user_id);
 
+    CREATE TABLE IF NOT EXISTS user_fonts (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      user_id INTEGER REFERENCES users(id) ON DELETE CASCADE,
+      family TEXT NOT NULL,
+      label TEXT NOT NULL,
+      url TEXT NOT NULL,
+      format TEXT NOT NULL,
+      created_at TEXT DEFAULT (datetime('now'))
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_user_fonts_user ON user_fonts(user_id);
+
+    CREATE TABLE IF NOT EXISTS text_presets (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      user_id INTEGER REFERENCES users(id) ON DELETE CASCADE,
+      name TEXT NOT NULL,
+      data TEXT NOT NULL,
+      created_at TEXT DEFAULT (datetime('now'))
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_text_presets_user ON text_presets(user_id);
+
     -- Defined in schema.ts but was never created here, so account stats
     -- refresh failed with "Failed query: select … from account_stats".
     CREATE TABLE IF NOT EXISTS account_stats (
@@ -269,6 +291,8 @@ export async function migrate() {
     "ALTER TABLE auto_pilots ADD COLUMN live_score_ref REAL",
     "ALTER TABLE auto_pilots ADD COLUMN live_windows INTEGER DEFAULT 0",
     "ALTER TABLE auto_pilots ADD COLUMN timezone TEXT",
+    "ALTER TABLE auto_pilots ADD COLUMN source TEXT DEFAULT 'vods'",
+    "ALTER TABLE auto_pilots ADD COLUMN clip_window INTEGER DEFAULT 1",
     "ALTER TABLE accounts ADD COLUMN user_id INTEGER REFERENCES users(id) ON DELETE CASCADE",
     "ALTER TABLE auto_responses ADD COLUMN last_checked_at TEXT",
     "ALTER TABLE auto_responses ADD COLUMN replies_sent INTEGER DEFAULT 0",

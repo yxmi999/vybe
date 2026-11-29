@@ -4,8 +4,9 @@
 // The template is stored as JSON and later spread into renderClip(), so it is
 // WHITELISTED here: only known keys with validated values survive. Anything
 // else (videoUrl, assets, trim…) is dropped — the engine supplies those itself.
+import { sanitizeTextStyle } from "./clip-filters";
 import {
-  ASPECT_KEYS, COLOR_FILTER_KEYS, isFontKey, sanitizeSplit,
+  ASPECT_KEYS, COLOR_FILTER_KEYS, sanitizeSplit,
   type AspectKey, type ColorFilterKey, type SplitConfig, type TextStyle,
 } from "./clip-filters";
 
@@ -24,7 +25,12 @@ export type PilotTemplate = {
   cropFill?: "crop" | "blur" | "split";
   split?: SplitConfig;                     // when cropFill === "split" (clip-only screens)
   autoFacecam?: boolean;                   // re-detect the facecam on every clip → frame screen 1 on it
-  caption?: string;
+  caption?: string;                        // fixed caption on every clip (wins over the AI caption)
+  // AI caption: the AI writes on-video text for EACH clip from what it sees
+  // and hears. Absent = "hook" (the long-standing default).
+  aiCaption?: AiCaptionMode;
+  captionTone?: CaptionTone;               // voice for the AI caption + post text
+  aiPostCaption?: boolean;                 // AI writes the post description (+ hashtags)
   textStyle?: TextStyle;                   // caption + subtitle font/template/colour
   subtitles?: PilotSubtitles;
   colorFilter?: ColorFilterKey;
@@ -37,11 +43,15 @@ export type PilotTemplate = {
   campaignId?: number;                     // revenue campaign for produced posts
 };
 
+export const AI_CAPTION_MODES = ["off", "hook", "full"] as const;
+export type AiCaptionMode = (typeof AI_CAPTION_MODES)[number];   // off · first seconds · whole clip
+export const CAPTION_TONES = ["hype", "funny", "dramatic", "chill"] as const;
+export type CaptionTone = (typeof CAPTION_TONES)[number];
+
 export const DEFAULT_SUBTITLES: PilotSubtitles = {
   enabled: true, style: "karaoke", language: "original", emoji: true, highlight: "FFE000", y: 72, size: 1.2,
 };
 
-const TEMPLATES = ["outline", "box", "shadow", "pop"] as const;
 const SUB_STYLES = ["karaoke", "word", "classic"] as const;
 const hex = (v: unknown, d: string) => (typeof v === "string" && /^[0-9a-fA-F]{6}$/.test(v) ? v.toUpperCase() : d);
 const num = (v: unknown, lo: number, hi: number, d: number) =>
@@ -67,13 +77,13 @@ export function sanitizePilotTemplate(raw: unknown): PilotTemplate {
 
   const caption = text(t.caption, 120);
   if (caption) out.caption = caption;
+  if ((AI_CAPTION_MODES as readonly string[]).includes(String(t.aiCaption))) out.aiCaption = t.aiCaption as AiCaptionMode;
+  if ((CAPTION_TONES as readonly string[]).includes(String(t.captionTone))) out.captionTone = t.captionTone as CaptionTone;
+  if (t.aiPostCaption === true) out.aiPostCaption = true;
   const ts = t.textStyle as Partial<TextStyle> | undefined;
   if (ts && typeof ts === "object") {
-    out.textStyle = {
-      font: isFontKey(ts.font) ? ts.font : "bold",
-      color: hex(ts.color, "FFFFFF"),
-      template: (TEMPLATES as readonly string[]).includes(String(ts.template)) ? ts.template as TextStyle["template"] : "outline",
-    };
+    // Full whitelist incl. the advanced options (library/uploaded font, outline, box, caps).
+    out.textStyle = sanitizeTextStyle(ts);
   }
 
   const s = t.subtitles as Partial<PilotSubtitles> | undefined;

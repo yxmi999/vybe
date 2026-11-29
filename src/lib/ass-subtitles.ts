@@ -90,12 +90,18 @@ export function buildAss(o: AssOptions): string {
   const font = { name: o.fontFamily, bold: o.fontBold };
   const base = assColor(o.style.color || "FFFFFF");
   const highlight = assColor(o.highlightHex || "FFE000");
-  const outlineCol = assColor("000000");
-  const look = o.look ?? DEFAULT_SUBTITLE_LOOK;
+  const baseLook = o.look ?? DEFAULT_SUBTITLE_LOOK;
+  // The text style's ALL CAPS applies to subtitles as well as the caption.
+  const look = { ...baseLook, uppercase: baseLook.uppercase || !!o.style.uppercase };
   const tb = borderForTemplate(o.style.template);
   const { borderStyle, shadow, back } = tb;
+  // BorderStyle 3 (opaque box) paints the box in OutlineColour, so the box
+  // template's colour/opacity go there; otherwise it's the stroke colour.
+  const outlineCol = borderStyle === 3
+    ? assColor(o.style.boxColor || "000000", Math.round(255 * (1 - (o.style.boxOpacity ?? 100) / 100)) & 0xff)
+    : assColor(o.style.outlineColor || "000000");
   // The box template's "outline" is the box padding — leave it; scale real strokes.
-  const outline = borderStyle === 3 ? tb.outline : Math.round(tb.outline * look.outline * 10) / 10;
+  const outline = borderStyle === 3 ? tb.outline : Math.round(tb.outline * look.outline * (o.style.strokeWidth ?? 1) * 10) / 10;
 
   const isWord = o.mode === "word";
   const sizeMul = o.sizeMul > 0 ? o.sizeMul : 1;

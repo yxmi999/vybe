@@ -3,7 +3,7 @@ import { useEffect, useState } from "react";
 import Link from "next/link";
 import {
   Plus, Loader2, Play, Pause, Trash2, AlertCircle, Check, Clock, ArrowUpRight, Sparkles, Lock,
-  Pencil, Tv, CalendarClock, Inbox, Send, LayoutGrid, Captions, Wand2, Zap, Eye, Radio,
+  Pencil, Tv, CalendarClock, Inbox, Send, LayoutGrid, Captions, Wand2, Zap, Eye, Radio, Trophy,
 } from "lucide-react";
 import { formatDistanceToNow } from "date-fns";
 import Worker from "@/components/icons/Worker";
@@ -314,9 +314,11 @@ function PilotCard({ pilot, busy, campaigns, onRun, onToggle, onDelete, onEdit, 
   const isLive = !!pilot.liveMode && pilot.liveState === "live";
   const features: { icon: React.ElementType; label: string }[] = [
     ...(pilot.liveMode ? [{ icon: Radio, label: "Live mode" }] : []),
+    ...(pilot.source === "top_clips" ? [{ icon: Trophy, label: `Best clips · ${pilot.clipWindow === 7 ? "7 days" : "24h"}` }] : []),
     ...(tpl.styleRef ? [{ icon: Wand2, label: "AI style" }] : []),
     ...(tpl.cropFill === "split" ? [{ icon: LayoutGrid, label: tpl.autoFacecam ? "Split · auto facecam" : "Split screen" }] : []),
     ...(tpl.subtitles?.enabled ? [{ icon: Captions, label: "Subtitles" }] : []),
+    ...(!tpl.caption && tpl.aiCaption !== "off" ? [{ icon: Sparkles, label: tpl.aiCaption === "full" ? "AI caption · whole clip" : "AI hook caption" }] : []),
     { icon: pilot.autoPost ? Sparkles : Eye, label: pilot.autoPost ? `Auto-post ≥${pilot.minConfidence}%` : "Review first" },
   ];
 

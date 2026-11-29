@@ -260,6 +260,10 @@ export const autoPilots = sqliteTable("auto_pilots", {
   clipsPerRun: integer("clips_per_run").default(3),
   minConfidence: integer("min_confidence").default(0), // 0-100; below → review even in auto mode
   autoPost: integer("auto_post", { mode: "boolean" }).default(false), // false = approval queue
+  // Where moments come from: 'vods' = chat-spike scan of new streams (default),
+  // 'top_clips' = the channel's most-viewed Twitch clips of the last clipWindow days.
+  source: text("source").default("vods"),
+  clipWindow: integer("clip_window").default(1),   // days (1 | 7) for source='top_clips'
   template: text("template"),                      // JSON: clips/process param set
   lastRunAt: text("last_run_at"),                  // ISO of last engine run
   lastVodId: text("last_vod_id"),                  // last source VOD processed (dedupe)
@@ -288,6 +292,28 @@ export const clipStyles = sqliteTable("clip_styles", {
   name: text("name").notNull(),
   style: text("style").notNull(),                  // JSON ClipStyle
   source: text("source"),                          // reference link / file name (display only)
+  createdAt: text("created_at").default(sql`(datetime('now'))`),
+});
+
+// Fonts a user uploaded for captions/subtitles. `family` is the name inside
+// the file (what libass matches on); `label` is what the picker shows.
+export const userFonts = sqliteTable("user_fonts", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  userId: integer("user_id").references(() => users.id, { onDelete: "cascade" }),
+  family: text("family").notNull(),
+  label: text("label").notNull(),
+  url: text("url").notNull(),
+  format: text("format").notNull(),                // 'ttf' | 'otf'
+  createdAt: text("created_at").default(sql`(datetime('now'))`),
+});
+
+// Saved text looks ("typography presets"): a TextStyle plus, optionally, the
+// animated-subtitle look and highlight colour. JSON in `data` (see lib/text-presets).
+export const textPresets = sqliteTable("text_presets", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  userId: integer("user_id").references(() => users.id, { onDelete: "cascade" }),
+  name: text("name").notNull(),
+  data: text("data").notNull(),
   createdAt: text("created_at").default(sql`(datetime('now'))`),
 });
 

@@ -28,13 +28,14 @@ import {
   formatTime, formatTimecode, SUB_LANGS, FONT_KEYS, TEMPLATE_KEYS, P, SPEED_OPTIONS,
   type ClipInfo, type AssetItem, type SubWord, type Subtitle,
 } from "./editor-types";
-import { textStyleCss, TextStylePicker, GlowDot, Section, DInput, DSlider, TransportBtn, ShortcutsModal } from "./editor-ui";
+import { textStyleCss, GlowDot, Section, DInput, DSlider, TransportBtn, ShortcutsModal } from "./editor-ui";
 import { useHistory } from "./useHistory";
 import { SubtitlePanel } from "./SubtitlePanel";
 import { ClipTimeline, type TrackItem, type TrackItemType, type TrackPatch } from "./ClipTimeline";
 import { EmptyState } from "./EmptyState";
 import { useStyles, StylePicker, CopyStyleModal, StyleTags, type StyleOption } from "./StyleStudio";
 import { styleLook } from "@/lib/clip-style";
+import { TextStyleEditor } from "./TextStyleEditor";
 import { DEFAULT_SUBTITLE_LOOK, sanitizeSubtitleLook, chunkWindows, caseWord, ACTIVE_SCALE, type SubtitleLook } from "@/lib/subtitle-look";
 import { uploadFile } from "@/lib/upload-client";
 import { SFX_LIBRARY, SFX_KEYS, type SfxKey } from "@/lib/sfx-library";
@@ -1544,7 +1545,7 @@ function ClipsInner() {
     if (typeof e.captionSize === "number")  setCaptionSize(Math.max(0.5, Math.min(2.5, e.captionSize)));
     setTextStyle((prev) => {
       const next = { ...prev };
-      if (typeof e.captionFont === "string" && (FONT_KEYS as readonly string[]).includes(e.captionFont)) next.font = e.captionFont as TextStyle["font"];
+      if (typeof e.captionFont === "string" && (FONT_KEYS as readonly string[]).includes(e.captionFont)) { next.font = e.captionFont as TextStyle["font"]; delete next.customFont; }
       if (typeof e.captionTemplate === "string" && (TEMPLATE_KEYS as readonly string[]).includes(e.captionTemplate)) next.template = e.captionTemplate as TextStyle["template"];
       if (typeof e.captionColor === "string") {
         const c = e.captionColor.replace(/[^0-9a-fA-F]/g, "").slice(0, 6);
@@ -3657,7 +3658,11 @@ function ClipsInner() {
                   </div>
                 </div>
               )}
-              {subtitles.length > 0 && <TextStylePicker style={textStyle} onChange={setTextStyle} />}
+              {subtitles.length > 0 && (
+                <TextStyleEditor style={textStyle} onChange={setTextStyle} title="Subtitle look"
+                  subtitleLook={subtitleLook} onSubtitleLook={setSubtitleLook}
+                  highlight={subtitleHighlight} onHighlight={setSubtitleHighlight} />
+              )}
             </Section>
 
             {/* ── Music ── */}
@@ -4393,7 +4398,7 @@ function ClipsInner() {
                     <Move size={11} className="text-violet-400" /> Drag the caption in the preview to place it
                     <span className="ml-auto font-mono text-white/25 tabular-nums">{Math.round(captionX)}, {Math.round(captionY)}</span>
                   </p>
-                  <TextStylePicker style={textStyle} onChange={setTextStyle} />
+                  <TextStyleEditor style={textStyle} onChange={setTextStyle} title="Caption look" />
 
                   {/* ── Timing — show the caption only inside a window ── */}
                   <div className="pt-2 mt-1 border-t border-white/[0.05] space-y-1.5">

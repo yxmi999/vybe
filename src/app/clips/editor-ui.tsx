@@ -2,84 +2,55 @@
 // Small presentational primitives for the clip editor (extracted from page.tsx).
 import { useState } from "react";
 import { ChevronRight, X } from "lucide-react";
-import { FONT_KEYS, TEXT_FONTS, type TextStyle } from "@/lib/clip-filters";
+import { TEXT_FONTS, type TextStyle } from "@/lib/clip-filters";
+import { ensureCustomFont } from "./fonts-client";
 
 // Same font files the export burns in (public/fonts, @font-face in globals.css).
 export const fontCss = (k: TextStyle["font"]) => `'${(TEXT_FONTS[k] ?? TEXT_FONTS.bold).css}', sans-serif`;
-const STYLE_FONTS_UI = FONT_KEYS.map((k) => ({ k, label: TEXT_FONTS[k].label }));
-const STYLE_TEMPLATES: { k: TextStyle["template"]; label: string }[] = [
-  { k: "outline", label: "Outline" }, { k: "box", label: "Box" }, { k: "shadow", label: "Shadow" }, { k: "pop", label: "Pop" },
-];
-const STYLE_COLORS = ["FFFFFF", "FFE000", "000000", "FF3B30", "34C759", "32ADE6", "FF2D92", "AF7BFF"];
+/** CSS font stack for a whole style: its library/uploaded font, then the bundled one. */
+export const styleFontCss = (style: TextStyle) =>
+  style.customFont ? `'${ensureCustomFont(style.customFont)}', ${fontCss(style.font)}` : fontCss(style.font);
+
+const rgba = (hex: string | undefined, fallback: string, a: number) => {
+  const h = (hex || fallback).replace(/[^0-9a-fA-F]/g, "").padEnd(6, "0").slice(0, 6);
+  return `rgba(${parseInt(h.slice(0, 2), 16)},${parseInt(h.slice(2, 4), 16)},${parseInt(h.slice(4, 6), 16)},${a})`;
+};
 
 // Approximate the burned-in look for the live preview.
 export function textStyleCss(style: TextStyle, sizePx: number, outlineMul = 1): React.CSSProperties {
   // Mirrors styleDrawOptions (lib/clip-filters): stroke ~ size/16, soft shadow.
   // paint-order keeps the stroke outside the glyph like ffmpeg's borderw.
   // outlineMul scales the stroke (animated subtitle look; 0 = no outline).
-  const stroke = Math.max(1, sizePx / 16) * outlineMul;
+  const mul = outlineMul * (style.strokeWidth ?? 1);
+  const stroke = Math.max(1, sizePx / 16) * mul;
   const sh = Math.max(1, sizePx / 22);
+  const line = `#${(style.outlineColor || "000000")}`;
   const css: React.CSSProperties = {
-    fontFamily: fontCss(style.font),
+    fontFamily: styleFontCss(style),
     color: `#${style.color}`,
     fontSize: `${sizePx}px`,
     fontWeight: 400, // each style is its own weight-specific file; never fake-bold
     lineHeight: 1.1,
     padding: "0 0.12em",
     paintOrder: "stroke fill",
+    textTransform: style.uppercase ? "uppercase" : undefined,
   };
   if (style.template === "box") {
-    css.background = "rgba(0,0,0,0.62)";
+    css.background = rgba(style.boxColor, "000000", (style.boxOpacity ?? 62) / 100);
     css.padding = "0.08em 0.28em";
     css.borderRadius = "0.12em";
+    if (style.strokeWidth) css.WebkitTextStroke = `${stroke * 2}px ${line}`;
   } else if (style.template === "shadow") {
-    css.textShadow = `${sh}px ${sh}px 0 rgba(0,0,0,0.7)`;
+    css.textShadow = `${sh}px ${sh}px 0 ${rgba(style.outlineColor, "000000", 0.7)}`;
+    if (style.strokeWidth) css.WebkitTextStroke = `${stroke * 2}px ${line}`;
   } else if (style.template === "pop") {
-    css.WebkitTextStroke = `${stroke * 1.6 * 2}px #000`;
-    css.textShadow = `${sh + 1}px ${sh + 2}px 0 rgba(0,0,0,0.9)`;
+    css.WebkitTextStroke = `${stroke * 1.6 * 2}px ${line}`;
+    css.textShadow = `${sh + 1}px ${sh + 2}px 0 ${rgba(style.outlineColor, "000000", 0.9)}`;
   } else {
-    css.WebkitTextStroke = `${stroke * 2}px #000`;
-    css.textShadow = `0 ${sh}px 0 rgba(0,0,0,0.35)`;
+    css.WebkitTextStroke = `${stroke * 2}px ${line}`;
+    css.textShadow = `0 ${sh}px 0 ${rgba(style.outlineColor, "000000", 0.35)}`;
   }
   return css;
-}
-
-export function TextStylePicker({ style, onChange }: { style: TextStyle; onChange: (s: TextStyle) => void }) {
-  return (
-    <div className="space-y-1.5 pt-1.5 mt-1 border-t border-white/[0.05]">
-      <p className="text-[10px] text-zinc-600 uppercase tracking-wider font-semibold">Text style</p>
-      <div className="grid grid-cols-3 gap-1">
-        {STYLE_FONTS_UI.map(({ k, label }) => (
-          <button key={k} type="button" onClick={() => onChange({ ...style, font: k })}
-            style={{ fontFamily: fontCss(k) }}
-            className={`py-1.5 rounded-md text-[12px] border transition-colors ${
-              style.font === k ? "bg-violet-600/20 border-violet-500/40 text-violet-200" : "bg-white/[0.03] border-white/[0.05] text-white/45 hover:text-white/70"
-            }`}>
-            {label}
-          </button>
-        ))}
-      </div>
-      <div className="flex gap-1">
-        {STYLE_TEMPLATES.map(({ k, label }) => (
-          <button key={k} type="button" onClick={() => onChange({ ...style, template: k })}
-            className={`flex-1 py-1.5 rounded-md text-[11px] font-semibold border transition-colors ${
-              style.template === k ? "bg-violet-600/20 border-violet-500/40 text-violet-200" : "bg-white/[0.03] border-white/[0.05] text-white/40 hover:text-white/65"
-            }`}>
-            {label}
-          </button>
-        ))}
-      </div>
-      <div className="flex items-center gap-1.5 flex-wrap">
-        {STYLE_COLORS.map((c) => (
-          <button key={c} type="button" onClick={() => onChange({ ...style, color: c })}
-            title={`#${c}`}
-            className={`w-6 h-6 rounded-full border transition-transform ${style.color === c ? "ring-2 ring-violet-400 scale-110 border-transparent" : "border-white/20 hover:scale-110"}`}
-            style={{ backgroundColor: `#${c}` }}
-          />
-        ))}
-      </div>
-    </div>
-  );
 }
 
 // ─── Glow dot ────────────────────────────────────────────────────────────────

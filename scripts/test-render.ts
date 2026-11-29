@@ -188,6 +188,13 @@ const cases: Case[] = [
       subtitleLook: { wordsPerLine: 0, uppercase: true, outline: 2, activeMode: "box", pop: true } } },
   { name: "caption with nasty chars (escaping)", over: { caption: "it's 100%: a, b; [test] \"x\"" } },
   { name: "caption windowed", over: { caption: "hi", captionStart: 1, captionEnd: 3 } },
+  // Advanced text options (outline colour/width, box colour/opacity, caps).
+  { name: "caption advanced outline", over: { caption: "caps & colour", textStyle: { ...STYLE, outlineColor: "FF2D92", strokeWidth: 2.2, uppercase: true } } },
+  { name: "caption advanced box", over: { caption: "boxed", textStyle: { font: "impact", color: "111111", template: "box", boxColor: "FFE000", boxOpacity: 90, strokeWidth: 0.5 } } },
+  { name: "caption no stroke", over: { caption: "flat", textStyle: { ...STYLE, template: "pop", strokeWidth: 0 } } },
+  { name: "classic subs advanced box", over: { subtitles: SUBS, textStyle: { font: "sans", color: "FFFFFF", template: "box", boxColor: "E11D2E", boxOpacity: 70, uppercase: true } } },
+  { name: "karaoke subs advanced", over: { subtitles: SUBS, subtitleStyle: "karaoke", textStyle: { ...STYLE, outlineColor: "1E1B4B", strokeWidth: 1.5, uppercase: true } } },
+  { name: "word subs box colour", over: { subtitles: SUBS, subtitleStyle: "word", textStyle: { font: "bold", color: "FFFFFF", template: "box", boxColor: "7C3AED", boxOpacity: 80 } } },
   { name: "speed 0.5x (setpts/atempo)", over: { speed: 0.5 } },
   { name: "speed 2x", over: { speed: 2 } },
   { name: "timed effects (enable windows)", over: { effects: [

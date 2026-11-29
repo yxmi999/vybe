@@ -15,7 +15,7 @@ import type { Subtitle } from "./timeline";
 import { detectFacecamInVideo, facecamAvailable } from "./facecam";
 import { outputDims, fitSplitToFacecam, panelForGameplay, splitCropRect, splitSlots } from "./clip-filters";
 import { eq, and, lte, or, isNull, asc } from "drizzle-orm";
-import { getArchiveVods, getLiveStatus, parseTwitchLogin } from "./twitch-gql";
+import { getArchiveVods, getLiveStatus, getTopClips, parseTwitchLogin } from "./twitch-gql";
 import { scanTwitchVodHighlights } from "./twitch-highlights";
 import { lift } from "./chat-highlights";
 import { extractTwitchVodSection } from "./vod-extract";
@@ -153,6 +153,7 @@ export type ClipJob = {
   // A cut plan already made for this exact section (e.g. re-rendering a
   // draft after a render fix) — skips the AI call instead of re-spending quota.
   presetAi?: ViralityResult;
+  extraMeta?: Record<string, unknown>; // source-specific post metadata (e.g. the Twitch clip)
 };
 
 export async function loadContext(pilot: AutoPilot, channelName: string): Promise<PilotContext> {
@@ -201,6 +202,7 @@ export async function produceClip(ctx: PilotContext, job: ClipJob): Promise<{ po
       trimEnd: baseEnd,
       includeAudio: true,
       planCut: true,
+      captionTone: tmpl.captionTone,
     }).catch((err) => {
       console.error(`[auto-pilot] pilot ${pilot.id} virality scoring failed:`, err instanceof Error ? err.message : err);
       return null;
@@ -234,8 +236,8 @@ export async function produceClip(ctx: PilotContext, job: ClipJob): Promise<{ po
 
   // The saved template carries the look (aspect, captions, filters); the
   // source-specific bits (videoUrl, dimensions, trim) come from the cut.
-  const { styleRef: _sr, subtitles: subCfg, campaignId: _c, autoFacecam, ...look } = tmpl;
-  void _sr; void _c;
+  const { styleRef: _sr, subtitles: subCfg, campaignId: _c, autoFacecam, aiCaption = "hook", captionTone: _t, aiPostCaption, ...look } = tmpl;
+  void _sr; void _c; void _t;
   // Auto facecam: find the webcam overlay in this clip (around the peak) and
   // frame screen 1 on it — follows the streamer if their layout changes —
   // and frame the gameplay screen clear of letterbox bars and the cam.
@@ -327,11 +329,12 @@ export async function produceClip(ctx: PilotContext, job: ClipJob): Promise<{ po
       : { subtitles: [] };
   }
 
-  // Hook text over the opening seconds (when the template has no fixed
-  // caption of its own): sits on the seam between cam and gameplay in a
-  // split, near the top otherwise — clear of the subtitles either way.
+  // AI caption (when the template has no fixed caption of its own): the AI's
+  // text for THIS clip, over the opening seconds ("hook", the default) or the
+  // whole clip ("full"); "off" skips it. Sits on the seam between cam and
+  // gameplay in a split, near the top otherwise — clear of the subtitles.
   let hookFields: Partial<RenderClipInput> = {};
-  const hookText = ai?.plan?.hookCaption ?? "";
+  const hookText = aiCaption === "off" ? "" : ai?.plan?.hookCaption ?? "";
   if (hookText && !look.caption) {
     const seam = isSplit && look.split ? splitSlots(look.split)[0].h * 100 : 14;
     hookFields = {
@@ -340,9 +343,10 @@ export async function produceClip(ctx: PilotContext, job: ClipJob): Promise<{ po
       captionY: Math.round(seam),
       captionSize: 1.15,
       // Caption windows are TIMELINE time (0 = the clip's first frame) to
-      // renderClip; 0 means "whole clip", hence the tiny start offset.
-      captionStart: 0.01,
-      captionEnd: HOOK_CAPTION_SEC,
+      // renderClip; 0/0 means "whole clip", hence the tiny start offset for a hook.
+      ...(aiCaption === "full"
+        ? { captionStart: 0, captionEnd: 0 }
+        : { captionStart: 0.01, captionEnd: HOOK_CAPTION_SEC }),
     };
   }
 
@@ -376,7 +380,8 @@ export async function produceClip(ctx: PilotContext, job: ClipJob): Promise<{ po
     platform: account?.platform ?? "youtube",
     // Description: the title plus a credit line back to the streamer —
     // clip channels that credit the source get far fewer claims/strikes.
-    content: (look.caption as string) || `${postTitle}\n\n🎥 ${channelName} on Twitch — twitch.tv/${parseTwitchLogin(pilot.channel)}`,
+    // "AI post caption": the AI's description + hashtags replace the title line.
+    content: (look.caption as string) || `${(aiPostCaption && ai?.plan?.postCaption) || postTitle}\n\n🎥 ${channelName} on Twitch — twitch.tv/${parseTwitchLogin(pilot.channel)}`,
     mediaUrls: JSON.stringify([url]),
     metadata: JSON.stringify({
       source: "autopilot",
@@ -390,10 +395,12 @@ export async function produceClip(ctx: PilotContext, job: ClipJob): Promise<{ po
       hookTrimSec: hookTrimSec > 0 ? hookTrimSec : null,
       tailTrimSec: tailTrimSec > 0 ? tailTrimSec : null,
       hookCaption: hookFields.caption ?? null,
+      postCaption: (aiPostCaption && ai?.plan?.postCaption) || null,
       facecam,
       clipLength: Math.round((finalEnd - finalStart) * 10) / 10,
       ...(style ? { style: style.name, editNotes } : {}),
       ...(job.live ? { live: true } : {}),
+      ...job.extraMeta,
       vodId: job.vodId,
       moment: m.t,
       isShort: true,
@@ -428,7 +435,120 @@ export async function runOneAutoPilot(pilot: AutoPilot, opts: RunOpts = {}): Pro
   if (pilot.platform !== "twitch") {
     return { pilotId: pilot.id, produced: 0, skipped: `platform ${pilot.platform} not supported yet` };
   }
+  if (pilot.source === "top_clips") return runTopClipsPass(pilot, opts);
   return pilot.liveMode ? runLivePass(pilot, opts) : runScheduledPass(pilot, opts);
+}
+
+// ── Top clips: the channel's most-viewed Twitch clips of the last 24h / 7d ──
+//
+// Viewers already picked these moments (and the view count ranks them), so no
+// chat scan is needed: each clip is re-cut from its VOD — with a little
+// lead-in and room for the AI to find the hook/payoff — then edited with the
+// template exactly like a chat-spike moment. Clips whose VOD is gone (deleted,
+// expired, sub-only) are skipped. Never re-uses a clip or a moment this
+// pilot already produced.
+const TOP_CLIPS_FETCH = 40;
+const TOP_CLIP_LEAD_IN = 3;          // seconds kept before the clip's own start
+const TOP_CLIP_OVERLAP_SEC = 45;     // two clips this close in one VOD = the same moment
+
+async function usedMoments(pilotId: number): Promise<{ clipIds: Set<string>; moments: { vodId: string; t: number }[] }> {
+  const res = await client.execute({
+    sql: `SELECT json_extract(metadata, '$.twitchClipId') AS cid, json_extract(metadata, '$.vodId') AS vod,
+                 json_extract(metadata, '$.moment') AS t
+            FROM posts WHERE json_extract(metadata, '$.autoPilotId') = ?`,
+    args: [pilotId],
+  });
+  const clipIds = new Set<string>();
+  const moments: { vodId: string; t: number }[] = [];
+  for (const r of res.rows as unknown as { cid: string | null; vod: string | null; t: number | null }[]) {
+    if (r.cid) clipIds.add(String(r.cid));
+    if (r.vod && r.t != null) moments.push({ vodId: String(r.vod), t: Number(r.t) });
+  }
+  return { clipIds, moments };
+}
+
+async function runTopClipsPass(pilot: AutoPilot, opts: RunOpts): Promise<RunResult> {
+  const now = new Date();
+  const result: RunResult = { pilotId: pilot.id, produced: 0 };
+  try {
+    const gate = await quotaGate(pilot);
+    if (!gate.ok) {
+      await markRun(pilot, now, pilot.lastVodId ?? null, gate.error);
+      return { ...result, skipped: gate.skipped };
+    }
+    const login = parseTwitchLogin(pilot.channel);
+    const windowDays = pilot.clipWindow === 7 ? 7 : 1;
+    const data = await getTopClips(login, windowDays, TOP_CLIPS_FETCH);
+    if (!data) {
+      await markRun(pilot, now, pilot.lastVodId ?? null, `No Twitch channel called "${login}".`);
+      return { ...result, skipped: "channel not found" };
+    }
+    const since = now.getTime() - windowDays * 86_400_000;
+    const inWindow = data.clips.filter((c) => Date.parse(c.created_at) >= since);
+    if (inWindow.length === 0) {
+      await markRun(pilot, now, pilot.lastVodId ?? null, null);
+      return { ...result, skipped: `no clips in the last ${windowDays === 1 ? "24 hours" : "7 days"}` };
+    }
+
+    const planCap = cappedClipsPerRun(gate.plan, pilot.clipsPerRun ?? 3);
+    const want = Math.min(planCap, gate.remaining, MAX_CLIPS_PER_INVOCATION);
+    const used = await usedMoments(pilot.id);
+    const taken = [...used.moments];
+    const overlaps = (vodId: string, t: number) => taken.some((m) => m.vodId === vodId && Math.abs(m.t - t) < TOP_CLIP_OVERLAP_SEC);
+
+    // Most-viewed first (Twitch already ranks them); one clip per moment.
+    const picks: { clip: (typeof inWindow)[number]; t: number }[] = [];
+    let noVod = 0;
+    for (const c of [...inWindow].sort((a, b) => b.view_count - a.view_count)) {
+      if (picks.length >= want) break;
+      if (used.clipIds.has(c.id)) continue;
+      if (!c.vod_id || c.vod_offset == null) { noVod++; continue; }
+      // "Peak" for produceClip: the section then starts TOP_CLIP_LEAD_IN before
+      // the clip and runs SECTION_LENGTH, covering the whole (≤60s) clip.
+      const t = Math.max(0, c.vod_offset - TOP_CLIP_LEAD_IN) + SECTION_PAD_BEFORE;
+      if (overlaps(c.vod_id, t)) continue;
+      taken.push({ vodId: c.vod_id, t });
+      picks.push({ clip: c, t });
+    }
+    if (picks.length === 0) {
+      const why = noVod > 0 && noVod === inWindow.filter((c) => !used.clipIds.has(c.id)).length
+        ? "Their top clips have no VOD to cut from (VODs off, expired or subscriber-only)."
+        : null;
+      await markRun(pilot, now, pilot.lastVodId ?? null, why);
+      return { ...result, skipped: why ?? "no new top clips" };
+    }
+
+    const ctx = await loadContext(pilot, data.channel.displayName);
+    const topViews = Math.max(1, picks[0].clip.view_count);
+    const slots = slotsForClips(now, picks.length, parseJsonArray<string>(pilot.postTimes, ["12:00"]), pilot.timezone ?? "UTC");
+    let produced = 0;
+    for (let i = 0; i < picks.length; i++) {
+      // Out of this invocation's time budget: the rest are picked up next run.
+      if (outOfTime(opts)) break;
+      const { clip, t } = picks[i];
+      try {
+        await produceClip(ctx, {
+          vodId: clip.vod_id!, vodTitle: clip.title, moment: { t, msgsPer5: 0 },
+          // Relative to this run's most-viewed clip.
+          confidence: Math.round((clip.view_count / topViews) * 100),
+          momentLift: NaN,
+          standsOut: true,   // viewers clipped it — a direct human vote
+          releaseAt: slots[i],
+          extraMeta: { twitchClipId: clip.id, twitchClipUrl: clip.url, twitchClipViews: clip.view_count, clippedBy: clip.creator_name },
+        });
+        produced++;
+      } catch (err) {
+        console.error(`[auto-pilot] pilot ${pilot.id} top clip ${clip.id} failed:`, err);
+      }
+    }
+    await markRun(pilot, now, pilot.lastVodId ?? null, produced === 0 ? "All clips failed to render — will retry next run." : null);
+    return { ...result, produced };
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    console.error(`[auto-pilot] pilot ${pilot.id} top-clips run error:`, message);
+    await markRun(pilot, now, pilot.lastVodId ?? null, message).catch(() => {});
+    return { ...result, error: message };
+  }
 }
 
 // ── Scheduled: once per slot, clip the newest FINISHED stream ───────────────

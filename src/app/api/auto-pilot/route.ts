@@ -64,8 +64,9 @@ export async function POST(req: NextRequest) {
   const {
     platform = "twitch", channel, targetAccountId,
     cadence, days, postTimes, clipsPerRun, minConfidence = 0,
-    autoPost = false, template, liveMode = false, timezone,
+    autoPost = false, template, liveMode = false, timezone, source, clipWindow,
   } = body;
+  const topClips = source === "top_clips";
 
   if (platform !== "twitch") return NextResponse.json({ error: "Only Twitch is supported right now." }, { status: 400 });
   if (!channel || !String(channel).trim()) return NextResponse.json({ error: "Enter a Twitch channel." }, { status: 400 });
@@ -108,7 +109,9 @@ export async function POST(req: NextRequest) {
     clipsPerRun: cappedRun,
     minConfidence: conf,
     autoPost: !!autoPost,
-    liveMode: liveMode === true,
+    liveMode: liveMode === true && !topClips,
+    source: topClips ? "top_clips" : "vods",
+    clipWindow: Number(clipWindow) === 7 ? 7 : 1,
     template: await cleanPilotTemplate(session.userId, template),
     nextRunAt: initialNextRun(cadence, dayList, times),
   }).returning();
