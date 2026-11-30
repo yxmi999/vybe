@@ -10,7 +10,7 @@ import {
   SkipBack, SkipForward, StepBack, StepForward, Undo2, Redo2, Keyboard, Maximize2, Minimize2,
 } from "lucide-react";
 import {
-  ASPECTS, ASPECT_KEYS, CAPTION_BASE_DIVISOR, type AspectKey, type CropKeyframe, type ZoomKeyframe,
+  ASPECTS, ASPECT_KEYS, CAPTION_BASE_DIVISOR, type AspectKey, type CropKeyframe, type ZoomKeyframe, type ZoomEase, ZOOM_MAX, ZOOM_EASES, zoomStateAt,
   type TextStyle, DEFAULT_TEXT_STYLE,
   buildVideoFilters, audioPitchFilters, audioFadeFilters, audioVolumeFilters, volumeAt,
   COLOR_FILTERS, COLOR_FILTER_KEYS, type ColorFilterKey,
@@ -28,7 +28,10 @@ import {
   formatTime, formatTimecode, SUB_LANGS, FONT_KEYS, TEMPLATE_KEYS, P, SPEED_OPTIONS,
   type ClipInfo, type AssetItem, type SubWord, type Subtitle,
 } from "./editor-types";
-import { textStyleCss, GlowDot, Section, DInput, DSlider, TransportBtn, ShortcutsModal } from "./editor-ui";
+import { textStyleCss, GlowDot, Section, DInput, DSlider, TransportBtn, ShortcutsModal, ResizeHandle } from "./editor-ui";
+import { ZoomBox, thinKeys } from "./ZoomBox";
+
+type ZoomMove = "punch" | "pushIn" | "pullOut" | "panRight" | "panLeft" | "panDown" | "panUp" | "drift";
 import { useHistory } from "./useHistory";
 import { SubtitlePanel } from "./SubtitlePanel";
 import { ClipTimeline, type TrackItem, type TrackItemType, type TrackPatch } from "./ClipTimeline";
@@ -135,6 +138,17 @@ function ClipsInner() {
   const [zoomKeys, setZoomKeys]               = useState<ZoomKeyframe[]>([]);
   const [zoomSmooth, setZoomSmooth]           = useState(true);
   const [zoomDirty, setZoomDirty]             = useState(false);
+  // Zoom focus point (0..100 % of the frame) — where the zoom punches in.
+  const [zoomX, setZoomX]                     = useState(50);
+  const [zoomY, setZoomY]                     = useState(50);
+  // Zoom box editing: "area" shows the full frame with the zoom box on top,
+  // "result" shows the zoomed output.
+  const [zoomView, setZoomView]               = useState<"area" | "result">("area");
+  const [zoomMoveLen, setZoomMoveLen]         = useState(1.5); // seconds, for quick moves
+  const [zoomRecording, setZoomRecording]     = useState(false);
+  const zoomRecRef  = useRef<{ samples: ZoomKeyframe[] } | null>(null);
+  const zoomLiveRef = useRef({ z: 1, x: 50, y: 50 });   // latest box values (recorder reads this)
+  const zoomHoldRef = useRef(false);                     // box drag in progress
   const [draggingCaption, setDraggingCaption] = useState(false);
 
   const cropEnabled = cropAspect !== "original";
@@ -307,7 +321,8 @@ function ClipsInner() {
       const cs = clipsRef.current;
       const mapped = sourceTimeToTimelineTime(cs, video.currentTime, ownerClipIdRef.current);
       if (mapped != null) setCurrentTime(mapped);
-      setCropDirty(false); setZoomDirty(false);
+      setCropDirty(false);
+      if (!zoomRecRef.current && !zoomHoldRef.current) setZoomDirty(false);
 
       // Playing across a clip boundary: jump the real video to the next
       // clip's source start (or pause, on the last clip) the instant we cross
@@ -375,6 +390,58 @@ function ClipsInner() {
     };
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [clip]);
+
+  // Smooth zoom preview while playing. `timeupdate` only fires ~4×/s, which
+  // makes motion zooms step visibly — so during playback a frame loop writes
+  // the transform straight onto the <video>, using the same evaluator as
+  // the render (React's own style catches up on the next tick).
+  const zoomTrackRef = useRef({ keys: zoomKeys, d: { zoom, x: zoomX, y: zoomY, smooth: zoomSmooth } });
+  zoomTrackRef.current = { keys: zoomKeys, d: { zoom, x: zoomX, y: zoomY, smooth: zoomSmooth } };
+  const zoomLoopOn = playing && zoomKeys.length > 0 && !zoomDirty && !zoomRecording;
+  useEffect(() => {
+    if (!zoomLoopOn) return;
+    let id = 0;
+    const tick = () => {
+      const v = videoRef.current;
+      const el = v as HTMLVideoElement | null;
+      if (v && el && el.dataset.zoomLive === "1") {
+        const t = sourceTimeToTimelineTime(clipsRef.current, v.currentTime, ownerClipIdRef.current);
+        if (t != null) {
+          const { keys, d } = zoomTrackRef.current;
+          const st = zoomStateAt(keys, t, d);
+          el.style.transform = `scale(${st.z.toFixed(4)})`;
+          el.style.transformOrigin = `${st.x}% ${st.y}%`;
+        }
+      }
+      id = requestAnimationFrame(tick);
+    };
+    id = requestAnimationFrame(tick);
+    return () => cancelAnimationFrame(id);
+  }, [zoomLoopOn]);
+
+  // Move recorder: while recording and playing, sample the box ~8×/s.
+  useEffect(() => {
+    if (!zoomRecording) return;
+    const iv = window.setInterval(() => {
+      const v = videoRef.current, rec = zoomRecRef.current;
+      if (!v || !rec || v.paused) return;
+      const t = sourceTimeToTimelineTime(clipsRef.current, v.currentTime, ownerClipIdRef.current);
+      if (t == null) return;
+      const last = rec.samples[rec.samples.length - 1];
+      if (last && t <= last.time + 0.05) return;
+      const { z, x, y } = zoomLiveRef.current;
+      rec.samples.push({ time: Number(t.toFixed(3)), z: Number(z.toFixed(3)), x: Math.round(x * 10) / 10, y: Math.round(y * 10) / 10 });
+    }, 125);
+    return () => window.clearInterval(iv);
+  }, [zoomRecording]);
+
+  // Playback stopping (pause button, end of clip) ends a recording.
+  const wasPlayingRef = useRef(false);
+  useEffect(() => {
+    if (wasPlayingRef.current && !playing && zoomRecRef.current) stopZoomRecording();
+    wasPlayingRef.current = playing;
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [playing]);
 
   useEffect(() => {
     if (!clip) return;
@@ -623,7 +690,7 @@ function ClipsInner() {
     setCaption(""); setCaptionX(50); setCaptionY(88); setCaptionSize(1); setTextStyle(DEFAULT_TEXT_STYLE);
     setCropAspect("original"); setCropFill("crop"); setCropX(50); setSplit(defaultSplit());
     setCropKeys([]); setCropSmooth(true); setCropDirty(false);
-    setZoom(1); setZoomKeys([]); setZoomSmooth(true); setZoomDirty(false);
+    setZoom(1); setZoomKeys([]); setZoomSmooth(true); setZoomDirty(false); setZoomX(50); setZoomY(50);
     setHighlights([]); setHighlightMsg(""); setAnalyzing(false);
     setSubtitles([]); setSubtitleLang("original"); setSubtitleMsg(""); setSubtitlesLoading(false);
     setSubtitleStyle("classic"); setSubtitleHighlight("FFE000");
@@ -1027,33 +1094,121 @@ function ClipsInner() {
   function setCropPos(x: number) { setCropX(x); setCropDirty(true); }
 
   // ── Zoom (time-based, mirrors the crop-keyframe machinery) ──
-  function zoomAt(t: number): number {
-    if (zoomKeys.length === 0) return zoom;
-    const ks = [...zoomKeys].sort((a, b) => a.time - b.time);
-    if (t <= ks[0].time) return ks[0].z;
-    const last = ks[ks.length - 1];
-    if (t >= last.time) return last.z;
-    for (let i = 0; i < ks.length - 1; i++) {
-      const a = ks[i], b = ks[i + 1];
-      if (t >= a.time && t <= b.time) {
-        if (!zoomSmooth) return a.z;
-        const f = (t - a.time) / ((b.time - a.time) || 1);
-        return a.z + (b.z - a.z) * f;
-      }
-    }
-    return last.z;
+  // One evaluator (lib/clip-filters zoomStateAt) drives the preview, the
+  // zoom box and — through the same easing math — the FFmpeg export.
+  const zoomDefaults = { zoom, x: zoomX, y: zoomY, smooth: zoomSmooth };
+  function zoomStateAtT(t: number) { return zoomStateAt(zoomKeys, t, zoomDefaults); }
+  function zoomAt(t: number): number { return zoomStateAtT(t).z; }
+  function zoomFocusAt(t: number): { x: number; y: number } { const s = zoomStateAtT(t); return { x: s.x, y: s.y }; }
+
+  const clampZ = (z: number) => Math.max(1, Math.min(ZOOM_MAX, z));
+  const clampP = (v: number) => Math.max(0, Math.min(100, v));
+
+  // Insert or update the keyframe at the playhead (keeps its easing).
+  function upsertZoomKey(time: number, z: number, x: number, y: number) {
+    const k = { z: Number(clampZ(z).toFixed(3)), x: Math.round(clampP(x) * 10) / 10, y: Math.round(clampP(y) * 10) / 10 };
+    setZoomKeys((prev) => {
+      const hit = prev.find((p) => Math.abs(p.time - time) <= 0.25);
+      const rest = prev.filter((p) => p !== hit);
+      return [...rest, { ...k, id: hit?.id ?? uid(), time: hit?.time ?? time, ease: hit?.ease ?? "smooth" }]
+        .sort((a, b) => a.time - b.time);
+    });
   }
 
-  function setZoomVal(z: number) { setZoom(Math.max(1, Math.min(3, z))); setZoomDirty(true); }
+  // The single entry point for "the user set zoom/focus to this". A static
+  // zoom just updates the values; once a motion track exists, the change is
+  // written to a keyframe at the playhead automatically (no extra click),
+  // except while recording — the recorder samples it instead.
+  function commitZoom(z: number, x: number, y: number) {
+    const nz = clampZ(z), nx = clampP(x), ny = clampP(y);
+    setZoom(nz); setZoomX(nx); setZoomY(ny); setZoomDirty(true);
+    zoomLiveRef.current = { z: nz, x: nx, y: ny };
+    if (zoomKeys.length > 0 && !zoomRecRef.current) upsertZoomKey(currentTime, nz, nx, ny);
+  }
+
+  // Current zoom/focus as shown at the playhead.
+  function zoomNow() {
+    return zoomKeys.length > 0 && !zoomDirty ? zoomStateAtT(currentTime) : { z: zoom, x: zoomX, y: zoomY };
+  }
+
+  function setZoomVal(z: number) { const s = zoomNow(); commitZoom(z, s.x, s.y); }
+  function setZoomFocus(x: number, y: number) { commitZoom(zoomNow().z, x, y); }
 
   function addZoomKey() {
-    const time = currentTime;
-    const z = Math.max(1, Math.min(3, Number(zoom.toFixed(2))));
+    const s = zoomNow();
+    upsertZoomKey(currentTime, s.z, s.x, s.y);
+    setZoomDirty(false);
+  }
+
+  function setZoomKeyEase(id: string, ease: ZoomEase) {
+    setZoomKeys((prev) => prev.map((k) => (k.id === id ? { ...k, ease } : k)));
+  }
+
+  // Replace whatever keys sit inside [a, b] with `add` (a ready-made move).
+  function spliceZoomKeys(a: number, b: number, add: ZoomKeyframe[]) {
     setZoomKeys((prev) =>
-      [...prev.filter((k) => Math.abs(k.time - time) > 0.25), { id: uid(), time, z }]
-        .sort((a, b) => a.time - b.time)
+      [...prev.filter((k) => k.time < a - 0.01 || k.time > b + 0.01), ...add.map((k) => ({ ...k, id: uid() }))]
+        .sort((p, q) => p.time - q.time),
     );
     setZoomDirty(false);
+  }
+
+  // ── Quick moves: one click adds a finished camera move at the playhead ──
+  function applyZoomMove(kind: ZoomMove) {
+    const end = timelineDuration > 0 ? timelineDuration : currentTime + zoomMoveLen;
+    const t0 = Math.max(0, Math.min(currentTime, end - 0.2));
+    const t1 = Math.min(end, t0 + zoomMoveLen);
+    const cur = zoomNow();
+    const zt = cur.z > 1.05 ? cur.z : 1.6;          // target zoom for the move
+    const zp = Math.max(1.5, zt);                    // pans need room to move
+    const { x, y } = cur;
+    const K = (time: number, z: number, kx: number, ky: number, ease: ZoomEase): ZoomKeyframe =>
+      ({ time: Number(time.toFixed(3)), z: Number(z.toFixed(3)), x: kx, y: ky, ease });
+    let add: ZoomKeyframe[];
+    switch (kind) {
+      case "punch":
+        add = [
+          ...(t0 > 0.05 ? [K(t0 - 0.04, 1, x, y, "cut")] : []),
+          K(t0, zt, x, y, "cut"),
+          K(t1, 1, x, y, "smooth"),
+        ];
+        break;
+      case "pushIn":   add = [K(t0, 1, x, y, "smooth"), K(t1, zt, x, y, "smooth")]; break;
+      case "pullOut":  add = [K(t0, zt, x, y, "smooth"), K(t1, 1, x, y, "smooth")]; break;
+      case "panRight": add = [K(t0, zp, 10, y, "smooth"), K(t1, zp, 90, y, "smooth")]; break;
+      case "panLeft":  add = [K(t0, zp, 90, y, "smooth"), K(t1, zp, 10, y, "smooth")]; break;
+      case "panDown":  add = [K(t0, zp, x, 10, "smooth"), K(t1, zp, x, 90, "smooth")]; break;
+      case "panUp":    add = [K(t0, zp, x, 90, "smooth"), K(t1, zp, x, 10, "smooth")]; break;
+      default:         add = [K(t0, 1.1, clampP(x - 15), clampP(y - 10), "linear"),
+                              K(t1, Math.min(ZOOM_MAX, 1.1 + zoomMoveLen * 0.08), clampP(x + 15), clampP(y + 10), "linear")];
+    }
+    spliceZoomKeys(add[0].time, add[add.length - 1].time, add);
+    setZoomView("area");
+  }
+
+  // ── Record a move: play the clip and drag the box to follow the action ──
+  function startZoomRecording() {
+    const v = videoRef.current;
+    if (!v) return;
+    const s = zoomNow();
+    setZoom(s.z); setZoomX(s.x); setZoomY(s.y); setZoomDirty(true);
+    zoomLiveRef.current = { z: s.z, x: s.x, y: s.y };
+    zoomRecRef.current = { samples: [] };
+    setZoomView("area");
+    setZoomRecording(true);
+    if (v.paused) togglePlay();
+  }
+
+  function stopZoomRecording() {
+    const rec = zoomRecRef.current;
+    zoomRecRef.current = null;
+    setZoomRecording(false);
+    const v = videoRef.current;
+    if (v && !v.paused) togglePlay();
+    if (!rec || rec.samples.length < 2) return;
+    const keys = thinKeys(rec.samples).map((k) => ({ ...k, ease: "linear" as ZoomEase }));
+    keys[keys.length - 1].ease = "smooth";
+    spliceZoomKeys(keys[0].time, keys[keys.length - 1].time, keys);
   }
 
   function removeZoomKey(id: string) {
@@ -1327,7 +1482,7 @@ function ClipsInner() {
   function captureEditState() {
     return {
       clips, caption, captionX, captionY, captionSize, textStyle,
-      cropAspect, cropFill, cropX, cropKeys, cropSmooth, zoom, zoomKeys, zoomSmooth, split,
+      cropAspect, cropFill, cropX, cropKeys, cropSmooth, zoom, zoomKeys, zoomSmooth, zoomX, zoomY, split,
       speed, brightness, contrast, saturation, colorFilter, mirror, fadeIn, fadeOut,
       vignette, loudnorm, captionStart, captionEnd, effects, volumeKeys, videoVolume,
       videoPitch, introText, outroText, subtitles, subtitleLang, subtitleStyle, subtitleHighlight, subtitleEmoji,
@@ -1349,6 +1504,7 @@ function ClipsInner() {
     setCropAspect(s.cropAspect); setCropFill(s.cropFill); setCropX(s.cropX); setSplit(s.split);
     setCropKeys(s.cropKeys); setCropSmooth(s.cropSmooth); setCropDirty(false);
     setZoom(s.zoom); setZoomKeys(s.zoomKeys); setZoomSmooth(s.zoomSmooth); setZoomDirty(false);
+    setZoomX(s.zoomX); setZoomY(s.zoomY);
     setSpeed(s.speed); setBrightness(s.brightness); setContrast(s.contrast); setSaturation(s.saturation);
     setColorFilter(s.colorFilter); setMirror(s.mirror); setFadeIn(s.fadeIn); setFadeOut(s.fadeOut);
     setVignette(s.vignette); setLoudnorm(s.loudnorm); setCaptionStart(s.captionStart); setCaptionEnd(s.captionEnd);
@@ -2145,7 +2301,7 @@ function ClipsInner() {
       const { filters: vBuilt } = buildVideoFilters({
         srcW: srcDims.w, srcH: srcDims.h, fps: srcFps,
         aspect: cropAspect, cropX, cropKeys: shiftedCropKeys, cropSmooth,
-        zoom, zoomKeys: shiftedZoomKeys, zoomSmooth, trimStart, brightness, contrast, speed,
+        zoom, zoomKeys: shiftedZoomKeys, zoomSmooth, zoomX, zoomY, trimStart, brightness, contrast, speed,
         saturation, colorFilter, mirror, fadeIn, fadeOut, trimEnd,
         effects: shiftedEffects, vignette,
         split: splitOn ? split : null,
@@ -2357,7 +2513,7 @@ function ClipsInner() {
           caption, captionX, captionY, captionSize, textStyle,
           cropAspect, cropFill, cropX, cropKeys, cropSmooth,
           split: splitOn ? split : undefined,
-          zoom, zoomKeys, zoomSmooth,
+          zoom, zoomKeys, zoomSmooth, zoomX, zoomY,
           introText, outroText,
           subtitles: subtitles.map((s) => ({
             start: s.start, end: s.end, text: s.text,
@@ -2423,6 +2579,10 @@ function ClipsInner() {
   // keyframe track exists, follow it at the current playhead time.
   const previewCropX = cropEnabled && cropKeys.length > 0 && !cropDirty ? cropXAt(currentTime) : cropX;
   const previewZoom  = zoomKeys.length > 0 && !zoomDirty ? zoomAt(currentTime) : zoom;
+  const previewFocus = zoomKeys.length > 0 && !zoomDirty ? zoomFocusAt(currentTime) : { x: zoomX, y: zoomY };
+  // Zoom box editor: Frame tab with the Zoom section open, on a plain frame.
+  const zoomPanelOpen = activeTab === "frame" && openSection === "zoom" && !blurFill && !splitOn;
+  const zoomEditing = zoomPanelOpen && (zoomView === "area" || zoomRecording);
 
   // Color pipeline for the live preview — mirrors the export's eq + preset chain,
   // plus any timed effect whose window contains the playhead.
@@ -2616,6 +2776,7 @@ function ClipsInner() {
                   <video
                     ref={videoRef}
                     src={srcUrl || undefined}
+                    data-zoom-live={!blurFill && !zoomEditing && !splitOn ? "1" : "0"}
                     className="relative w-full h-full pointer-events-none"
                     style={{
                       // In split mode this element stays the playback master
@@ -2623,8 +2784,8 @@ function ClipsInner() {
                       opacity: splitOn ? 0 : 1,
                       objectFit: blurFill ? "contain" : "cover",
                       objectPosition: blurFill ? "center" : `${previewCropX}% 50%`,
-                      transform: blurFill ? "none" : `scale(${previewZoom.toFixed(3)})`,
-                      transformOrigin: `${previewCropX}% 50%`,
+                      transform: blurFill || zoomEditing ? "none" : `scale(${previewZoom.toFixed(3)})`,
+                      transformOrigin: `${previewFocus.x}% ${previewFocus.y}%`,
                       filter: previewFilter,
                     }}
                     onEnded={() => setPlaying(false)}
@@ -2643,6 +2804,33 @@ function ClipsInner() {
                     />
                   )}
                 </div>
+
+                {/* Zoom box — the bright box is what viewers will see */}
+                {zoomEditing && (
+                  <ZoomBox
+                    z={previewZoom} x={previewFocus.x} y={previewFocus.y} mirror={mirror}
+                    recording={zoomRecording}
+                    onChange={commitZoom}
+                    onDragStart={() => {
+                      zoomHoldRef.current = true;
+                      const v = videoRef.current;
+                      if (v && !v.paused && !zoomRecRef.current) togglePlay();
+                    }}
+                    onDragEnd={() => { zoomHoldRef.current = false; }}
+                  />
+                )}
+                {zoomPanelOpen && (
+                  <div className="absolute right-2 top-2 z-[26] flex rounded-lg overflow-hidden border border-white/15 bg-black/70 backdrop-blur-sm text-[11px] font-semibold">
+                    {([["area", "Edit area"], ["result", "Result"]] as const).map(([v, label]) => (
+                      <button key={v} type="button" disabled={zoomRecording}
+                        onPointerDown={(e) => e.stopPropagation()}
+                        onClick={(e) => { e.stopPropagation(); setZoomView(v); }}
+                        className={`px-2.5 py-1 transition-colors ${zoomView === v ? "bg-violet-600 text-white" : "text-white/65 hover:text-white"}`}>
+                        {label}
+                      </button>
+                    ))}
+                  </div>
+                )}
 
                 {/* Vignette preview */}
                 {vignette && (
@@ -2681,10 +2869,11 @@ function ClipsInner() {
                     style={{ left: `${captionX}%`, top: `${captionY}%`, maxWidth: "92%" }}
                   >
                     <span
-                      className={`inline-block break-words text-center transition-all ${draggingCaption ? "ring-2 ring-violet-400/70 rounded" : ""}`}
+                      className={`group/cap relative inline-block break-words text-center ${draggingCaption ? "ring-2 ring-violet-400/70 rounded" : ""}`}
                       style={{ ...textStyleCss(textStyle, Math.max(8, ((stageH || 320) / CAPTION_BASE_DIVISOR) * captionSize)), maxWidth: "100%" }}
                     >
                       {caption}
+                      <ResizeHandle value={captionSize} min={0.5} max={2.5} onChange={setCaptionSize} label="Caption size" />
                     </span>
                   </div>
                 )}
@@ -2713,7 +2902,8 @@ function ClipsInner() {
                     className="absolute z-20 -translate-x-1/2 -translate-y-1/2 cursor-move select-none touch-none px-[6%] text-center"
                     style={{ left: `${subtitleX}%`, top: `${subtitleY}%`, maxWidth: "94%" }}
                   >
-                    <span className={`inline-block leading-tight ${draggingSubtitle ? "ring-2 ring-violet-400/70 rounded" : ""}`}>
+                    <span className={`group/cap relative inline-block leading-tight ${draggingSubtitle ? "ring-2 ring-violet-400/70 rounded" : ""}`}>
+                      <ResizeHandle value={subtitleSize} min={0.4} max={3} onChange={setSubtitleSize} label="Subtitle size" />
                       {subtitleStyle === "classic" && (
                         <span className="inline-block" style={textStyleCss(textStyle, Math.max(9, (stageH || 320) / 26) * subtitleSize)}>
                           {currentSubtitle.text}
@@ -4068,57 +4258,133 @@ function ClipsInner() {
               )}
             </Section>
 
-            {/* ── Zoom (Style tab) ── */}
+            {/* ── Zoom (Frame tab) ── */}
             <Section icon={ZoomIn} label="Zoom" hidden={activeTab !== "frame"} {...sec("zoom")}
               active={zoom > 1.001 || zoomKeys.length > 0}
               summary={zoomKeys.length > 0 ? `${zoomKeys.length} kf` : zoom > 1.001 ? `${zoom.toFixed(2)}×` : "Off"}
               badge={zoom > 1.001 || zoomKeys.length > 0
-                ? <button type="button" onClick={(e) => { e.stopPropagation(); setZoom(1); setZoomKeys([]); setZoomDirty(false); }}
+                ? <button type="button" onClick={(e) => { e.stopPropagation(); setZoom(1); setZoomKeys([]); setZoomX(50); setZoomY(50); setZoomDirty(false); }}
                     className="text-[11px] text-white/20 hover:text-violet-300 transition-colors duration-150 font-medium">reset</button>
                 : undefined}>
               {(() => {
                 const z = Math.round(previewZoom * 100) / 100;
                 const sortedZoomKeys = [...zoomKeys].sort((a, b) => a.time - b.time);
+                const chip = (on: boolean) => `rounded-md border text-[11px] font-semibold transition-colors ${
+                  on ? "bg-violet-600/25 border-violet-500/40 text-violet-200" : "bg-white/[0.03] border-white/[0.08] text-white/55 hover:text-white/85 hover:border-white/20"}`;
+                const MOVES: { id: ZoomMove; label: string; hint: string }[] = [
+                  { id: "punch",    label: "Punch-in", hint: "Snap in, then ease back out" },
+                  { id: "pushIn",   label: "Push in",  hint: "Slow zoom toward the box" },
+                  { id: "pullOut",  label: "Pull out", hint: "Ease back to the full frame" },
+                  { id: "drift",    label: "Drift",    hint: "Slow cinematic drift + zoom" },
+                  { id: "panLeft",  label: "← Pan",    hint: "Glide from right to left" },
+                  { id: "panRight", label: "Pan →",    hint: "Glide from left to right" },
+                  { id: "panUp",    label: "↑ Tilt",   hint: "Glide from bottom to top" },
+                  { id: "panDown",  label: "Tilt ↓",   hint: "Glide from top to bottom" },
+                ];
+                const EASE_LABEL: Record<ZoomEase, string> = { smooth: "Smooth", linear: "Linear", cut: "Cut" };
+                const nextEase = (e: ZoomEase): ZoomEase => ZOOM_EASES[(ZOOM_EASES.indexOf(e) + 1) % ZOOM_EASES.length];
                 return (
                   <>
-                    <DSlider resetTo={1} label="Zoom level" value={z} min={1} max={3} step={0.05}
-                      onChange={setZoomVal} format={(v) => `${v.toFixed(2)}×`} />
-                    <p className="text-[11px] text-white/20 leading-relaxed">
-                      Punches in toward the crop position. 1.00× is off.
-                    </p>
+                    {blurFill || splitOn ? (
+                      <p className="text-[11px] text-amber-300/70 leading-relaxed">
+                        Zoom doesn&apos;t apply in {blurFill ? "blur-fill" : "split-screen"} mode. Switch Fill to Crop to use it.
+                      </p>
+                    ) : (
+                      <p className="text-[11px] text-white/35 leading-relaxed">
+                        The bright box on the video is what viewers see. <b className="text-white/55">Drag</b> it to move,
+                        drag a <b className="text-white/55">corner</b> or <b className="text-white/55">scroll</b> to zoom,
+                        or <b className="text-white/55">click</b> anywhere to jump there.
+                      </p>
+                    )}
 
-                    {/* ── Motion zoom (keyframes) ── */}
+                    <DSlider resetTo={1} label="Zoom level" value={z} min={1} max={ZOOM_MAX} step={0.05}
+                      onChange={setZoomVal} format={(v) => `${v.toFixed(2)}×`} />
+
+                    {/* Position presets */}
+                    <div className="flex items-center gap-3">
+                      <div className="grid grid-cols-3 gap-1 flex-shrink-0" role="group" aria-label="Zoom position">
+                        {[0, 50, 100].flatMap((py) => [0, 50, 100].map((px) => {
+                          const on = Math.abs(previewFocus.x - px) < 4 && Math.abs(previewFocus.y - py) < 4;
+                          return (
+                            <button key={`${px}-${py}`} type="button"
+                              aria-label={`Zoom ${py === 0 ? "top" : py === 50 ? "middle" : "bottom"} ${px === 0 ? "left" : px === 50 ? "center" : "right"}`}
+                              onClick={() => commitZoom(Math.max(previewZoom, 1.5), px, py)}
+                              className={`w-6 h-6 flex items-center justify-center ${chip(on)}`}>
+                              <span className={`w-1.5 h-1.5 rounded-full ${on ? "bg-violet-300" : "bg-white/40"}`} />
+                            </button>
+                          );
+                        }))}
+                      </div>
+                      <div className="flex-1 min-w-0 space-y-1.5">
+                        <DSlider resetTo={50} label="Left ↔ right" value={Math.round(previewFocus.x)} min={0} max={100} step={1}
+                          onChange={(v) => setZoomFocus(v, previewFocus.y)} format={(v) => `${Math.round(v)}%`} />
+                        <DSlider resetTo={50} label="Top ↕ bottom" value={Math.round(previewFocus.y)} min={0} max={100} step={1}
+                          onChange={(v) => setZoomFocus(previewFocus.x, v)} format={(v) => `${Math.round(v)}%`} />
+                      </div>
+                    </div>
+
+                    {/* ── Movement ── */}
                     <div className="pt-2.5 mt-1 border-t border-white/[0.05] space-y-2">
                       <div className="flex items-center justify-between">
-                        <span className="text-[11px] text-zinc-500 font-semibold uppercase tracking-wider">Motion zoom</span>
-                        {zoomKeys.length > 1 && (
-                          <div className="flex rounded-md overflow-hidden border border-white/[0.08]">
-                            {([
-                              { m: true,  label: "Ramp" },
-                              { m: false, label: "Cut" },
-                            ] as const).map(({ m, label }) => (
-                              <button key={label} type="button" onClick={() => setZoomSmooth(m)}
-                                className={`px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wider transition-colors ${
-                                  zoomSmooth === m ? "bg-violet-600/25 text-violet-300" : "text-white/25 hover:text-white/45"
-                                }`}>
-                                {label}
-                              </button>
-                            ))}
-                          </div>
-                        )}
+                        <span className="text-[11px] text-zinc-500 font-semibold uppercase tracking-wider">Movement</span>
+                        <div className="flex items-center gap-1" role="group" aria-label="Move length">
+                          {[0.5, 1, 1.5, 3].map((d) => (
+                            <button key={d} type="button" onClick={() => setZoomMoveLen(d)}
+                              className={`px-1.5 py-0.5 ${chip(zoomMoveLen === d)}`}>{d}s</button>
+                          ))}
+                        </div>
+                      </div>
+                      <div className="grid grid-cols-4 gap-1">
+                        {MOVES.map((m) => (
+                          <button key={m.id} type="button" title={m.hint} disabled={zoomRecording || blurFill || splitOn}
+                            onClick={() => applyZoomMove(m.id)}
+                            className={`py-1.5 disabled:opacity-40 ${chip(false)}`}>
+                            {m.label}
+                          </button>
+                        ))}
+                      </div>
+                      <p className="text-[10px] text-white/25 leading-relaxed">
+                        Adds the move at the playhead ({formatTime(currentTime)}), aimed at the box.
+                      </p>
+
+                      <button type="button" disabled={blurFill || splitOn}
+                        onClick={() => (zoomRecording ? stopZoomRecording() : startZoomRecording())}
+                        className={`w-full flex items-center justify-center gap-1.5 py-2 rounded-md text-[12px] font-semibold border transition-colors disabled:opacity-40 ${
+                          zoomRecording
+                            ? "bg-red-600/25 border-red-500/50 text-red-200 hover:bg-red-600/35"
+                            : "bg-white/[0.04] border-white/[0.1] text-white/80 hover:bg-white/[0.08]"}`}>
+                        <span className={`w-2.5 h-2.5 rounded-full ${zoomRecording ? "bg-red-500 animate-pulse" : "bg-red-500/80"}`} />
+                        {zoomRecording ? "Stop recording" : "Record a move"}
+                      </button>
+                      <p className="text-[10px] text-white/25 leading-relaxed">
+                        {zoomRecording
+                          ? "Drag the box to follow the action. Pause or press Stop when done."
+                          : "Plays the clip while you drag the box to follow the action. Your movement becomes keyframes."}
+                      </p>
+
+                      {/* Keyframes */}
+                      <div className="flex items-center justify-between pt-1">
+                        <span className="text-[11px] text-zinc-500 font-semibold uppercase tracking-wider">
+                          Keyframes{zoomKeys.length > 0 ? ` · ${zoomKeys.length}` : ""}
+                        </span>
+                        <div className="flex items-center gap-2">
+                          {zoomKeys.length > 0 && (
+                            <button type="button" onClick={() => { setZoomKeys([]); setZoomDirty(false); }}
+                              className="text-[10px] text-white/30 hover:text-red-400 transition-colors">Clear all</button>
+                          )}
+                          <button type="button" onClick={addZoomKey}
+                            className="flex items-center gap-1 px-2 py-0.5 rounded-md bg-violet-600/15 border border-violet-500/25 text-violet-300 text-[11px] font-semibold hover:bg-violet-600/25">
+                            <Plus size={10} /> Add @ {formatTime(currentTime)}
+                          </button>
+                        </div>
                       </div>
 
-                      <button type="button" onClick={addZoomKey}
-                        className="w-full flex items-center justify-center gap-1.5 py-1.5 rounded-md
-                          bg-violet-600/15 border border-violet-500/25 text-violet-300 text-[11px] font-semibold
-                          hover:bg-violet-600/25 hover:border-violet-500/40 transition-all duration-200">
-                        <Plus size={10} /> Keyframe @ {formatTime(currentTime)} · {z.toFixed(2)}×
-                      </button>
-
                       {sortedZoomKeys.length > 0 && (
-                        <div className="space-y-1">
-                          {sortedZoomKeys.map((k) => {
+                        <div className="space-y-1 max-h-48 overflow-y-auto pr-0.5">
+                          {sortedZoomKeys.map((k, i) => {
                             const active = Math.abs(k.time - currentTime) < 0.25;
+                            const ease: ZoomEase = k.ease ?? (zoomSmooth ? "linear" : "cut");
+                            const isLast = i === sortedZoomKeys.length - 1;
                             return (
                               <div key={k.id}
                                 className={`flex items-center gap-1.5 rounded-md px-2 py-1 border transition-colors ${
@@ -4128,21 +4394,31 @@ function ClipsInner() {
                                   className="font-mono text-[11px] text-violet-300/80 hover:text-violet-200 tabular-nums">
                                   {formatTime(k.time)}
                                 </button>
-                                <span className="text-[11px] text-white/40 flex-1">{k.z.toFixed(2)}×</span>
-                                <button type="button" onClick={() => removeZoomKey(k.id!)}
+                                <span className="text-[11px] text-white/45 flex-1 truncate">
+                                  {k.z.toFixed(2)}×
+                                  {k.x != null && <span className="text-white/25"> · {Math.round(k.x)},{Math.round(k.y ?? 50)}</span>}
+                                </span>
+                                {!isLast && (
+                                  <button type="button" onClick={() => setZoomKeyEase(k.id!, nextEase(ease))}
+                                    title="How it moves to the next keyframe (click to change)"
+                                    className={`px-1.5 py-0.5 text-[10px] ${chip(false)}`}>
+                                    → {EASE_LABEL[ease]}
+                                  </button>
+                                )}
+                                <button type="button" onClick={() => removeZoomKey(k.id!)} aria-label="Delete keyframe"
                                   className="text-white/20 hover:text-red-400 transition-colors">
                                   <X size={11} />
                                 </button>
                               </div>
                             );
                           })}
-                          <p className="text-[10px] text-white/20 leading-relaxed">
-                            {zoomKeys.length < 2
-                              ? "Add another keyframe at a later time to animate the zoom."
-                              : zoomSmooth ? "Zoom ramps smoothly between keyframes." : "Zoom snaps at each keyframe."}
-                          </p>
                         </div>
                       )}
+                      <p className="text-[10px] text-white/20 leading-relaxed">
+                        {zoomKeys.length === 0
+                          ? "No keyframes: the zoom stays fixed for the whole clip."
+                          : "Moving the box now updates the keyframe at the playhead (or adds one)."}
+                      </p>
                     </div>
                   </>
                 );

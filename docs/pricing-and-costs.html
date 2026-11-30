@@ -67,7 +67,7 @@
     <p class="lead">An internal business sheet for the <b>Vybe beta</b> — what it offers, a proposed pricing
       structure, the real per-unit costs behind each feature, and a profit model at three scales.
       This sheet covers <b>only the beta feature set</b>; AI generation is not included.</p>
-    <p class="sub">Prepared 2026‑06‑16 · All figures are planning estimates in USD — adjust the assumptions to your real numbers.</p>
+    <p class="sub">Prepared 2026‑06‑16 · Free-tier cost recalculated 2026‑11‑30 (§4b) · All figures are planning estimates in USD — adjust the assumptions to your real numbers.</p>
   </header>
 
   <!-- ───────────────────────── WHAT VYBE OFFERS ───────────────────────── -->
@@ -104,9 +104,11 @@
         <li>3 connected accounts</li>
         <li>10 scheduled posts / mo</li>
         <li>Clip editor (with watermark)</li>
-        <li>5 auto-clips / mo</li>
+        <li>10 clips / mo (after email verification)</li>
+        <li>720p exports, clips auto-delete after 7 days</li>
         <li>Basic analytics</li>
-        <li class="no">AI titles / captions</li>
+        <li>AI tools, capped at 30 / hour · 100 / day</li>
+        <li class="no">Auto-Pilot</li>
         <li class="no">Auto-Respond</li>
       </ul>
     </div>
@@ -148,10 +150,13 @@
     <table>
       <thead><tr><th>Service</th><th>Used for</th><th class="num">Unit cost</th><th>Notes</th></tr></thead>
       <tbody>
-        <tr><td>Gemini Flash (vision)</td><td>AI titles, captions, hashtags, edit assistant</td><td class="num">~$0.003 / call</td><td>Reads a few frames + short output</td></tr>
-        <tr><td>Gemini (transcription)</td><td>Auto-subtitles</td><td class="num">~$0.01 / clip</td><td>Per processed clip</td></tr>
-        <tr><td>yt-dlp + FFmpeg compute</td><td>Auto-Clipper download &amp; render</td><td class="num">~$0.01 / clip</td><td>Server CPU (Active CPU pricing)</td></tr>
-        <tr><td>Vercel Blob + bandwidth</td><td>Storing &amp; serving clips</td><td class="num">~$0.02–0.05 / GB</td><td>~20–50 MB per clip</td></tr>
+        <tr><td>Gemini 2.5 Flash (vision)</td><td>AI titles, captions, hashtags, reframe, facecam</td><td class="num">~$0.003–0.004 / call</td><td>A few frames in, short output ($0.30/M in, $2.50/M out)</td></tr>
+        <tr><td>Gemini 2.5 Flash (agent)</td><td>Edit assistant (multi-step tool loop)</td><td class="num">~$0.008 / request</td><td>~3 steps × ~4K tokens in</td></tr>
+        <tr><td>Gemini 2.5 Flash (video)</td><td>Auto-edit, style analysis</td><td class="num">~$0.015–0.02 / call</td><td>~263 tokens per second of video + reasoning output</td></tr>
+        <tr><td>Groq Whisper large-v3-turbo</td><td>Auto-subtitles, transcripts</td><td class="num">~$0.001 / clip</td><td>$0.04 per audio hour; Gemini audio fallback ~$0.006</td></tr>
+        <tr><td>Highlight verification</td><td>VOD highlight scans (≤8 reaction checks)</td><td class="num">~$0.01 / scan</td><td>12 s audio windows, Whisper + Gemini</td></tr>
+        <tr><td>yt-dlp + FFmpeg compute</td><td>Clip import &amp; server export render</td><td class="num">~$0.006 / clip</td><td>Active CPU $0.128/h; 720p render ≈ 90 CPU-s</td></tr>
+        <tr><td>Vercel Blob + bandwidth</td><td>Storing &amp; serving clips</td><td class="num">~$0.05 / GB out</td><td>Storage $0.023/GB-mo — negligible with a 7-day expiry</td></tr>
       </tbody>
     </table>
   </div>
@@ -195,13 +200,54 @@
       </table>
     </div>
   </div>
-  <div class="note">A <b>Free</b> user costs roughly <b>$0.50/mo</b> to serve (capped usage, watermarked exports,
-    no AI text). That's the customer-acquisition cost baked into the funnel.</div>
+  <div class="note">A <b>Free</b> user costs roughly <b>$0.15/mo</b> on average (recalculated in §4b from the
+    current limits). That's the customer-acquisition cost baked into the funnel.</div>
+
+  <!-- ───────────────────────── FREE USER COST ───────────────────────── -->
+  <h2><span class="num">4b.</span>Free user cost — recalculated 2026‑11‑30</h2>
+  <p class="sub">Based on the limits in the code today: 10 clips/month, 720p watermarked exports, 7-day
+    auto-delete, no Auto-Pilot, and a shared AI budget of 30 requests/hour and 100/day
+    (<code>src/lib/plan.ts</code>, <code>src/lib/ai-limit.ts</code>). AI is priced at paid provider rates.</p>
+  <div class="grid2">
+    <div class="panel">
+      <table>
+        <thead><tr><th>Per clip</th><th class="num">Cost</th></tr></thead>
+        <tbody>
+          <tr><td>Import (yt-dlp, function CPU)</td><td class="num">$0.002</td></tr>
+          <tr><td>Server export render, 720p</td><td class="num">$0.004</td></tr>
+          <tr><td>Storage, 7 days (~70 MB)</td><td class="num">$0.0005</td></tr>
+          <tr><td>Bandwidth (~150–200 MB: preview, download, platform pulls)</td><td class="num">$0.009</td></tr>
+          <tr class="total"><td>Media cost per clip</td><td class="num">~$0.015</td></tr>
+          <tr><td>AI per clip (~7 calls: 2 titles, 2 assistant, subtitles, ½ auto-edit, ½ virality, misc.)</td><td class="num">~$0.035</td></tr>
+          <tr class="total"><td>All-in per clip</td><td class="num">~$0.05</td></tr>
+        </tbody>
+      </table>
+    </div>
+    <div class="panel">
+      <table>
+        <thead><tr><th>Free user profile / mo</th><th class="num">Cost</th></tr></thead>
+        <tbody>
+          <tr><td>Sign-up only (≤1 clip, ~3 AI calls) · 60%</td><td class="num">~$0.03</td></tr>
+          <tr><td>Typical active (4 clips, ~25 AI calls) · 30%</td><td class="num">~$0.21</td></tr>
+          <tr><td>Hits the clip cap (10 clips, ~70 AI calls) · 10%</td><td class="num">~$0.51</td></tr>
+          <tr class="total"><td>Blended average</td><td class="num">~$0.13 → use $0.15</td></tr>
+          <tr><td style="color:var(--mut2)">Ceiling: 100 AI calls/day × 30 days</td><td class="num neg">$18–60</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </div>
+  <div class="note"><b>The old $0.50 assumption was too high for the average user, but the AI cap is now the real exposure.</b>
+    The clip cap and 7-day expiry keep media costs to ~$0.15 even for a maxed-out user. AI is different: free
+    users can run every AI tool, and 100 requests/day allows ~3,000 a month. At ~$0.006 per average call that's ~$18,
+    or ~$60 if a script only calls video-heavy tools (auto-edit, style analysis). That one user costs as much as
+    ~120–400 normal free users. Lowering the free cap to about <b>20/day</b> (env <code>AI_FREE_PER_DAY</code>, no deploy) brings the
+    ceiling to ~$4–12 and does not affect the typical user (~1/day). If the Gemini/Groq key pools run on free-tier
+    keys, the AI lines are $0 until quota, and the blended cost drops to ~$0.05.</div>
 
   <!-- ───────────────────────── PROFIT MODEL ───────────────────────── -->
   <h2><span class="num">5.</span>Profit estimate at three scales</h2>
   <p class="sub">Assumptions: paid mix <b>70% Creator / 30% Pro</b> → blended ARPU <b>$17.50</b>, blended gross
-    margin <b>$10.86/paid user</b>. Free-to-paid ratio <b>18:1</b> (free users cost $0.50 each). Fixed
+    margin <b>$10.86/paid user</b>. Free-to-paid ratio <b>18:1</b> (free users cost <b>$0.15</b> each — §4b). Fixed
     overhead = base hosting, domains, email, tools.</p>
   <div class="panel" style="margin-top:14px">
     <table>
@@ -217,31 +263,29 @@
         <tr><td>Free users (18×)</td><td class="num">4,500</td><td class="num">18,000</td><td class="num">90,000</td></tr>
         <tr><td>Monthly revenue</td><td class="num">$4,375</td><td class="num">$17,500</td><td class="num">$87,500</td></tr>
         <tr><td>Paid gross margin</td><td class="num">$2,714</td><td class="num">$10,857</td><td class="num">$54,285</td></tr>
-        <tr><td>Free-user cost</td><td class="num neg">−$2,250</td><td class="num neg">−$9,000</td><td class="num neg">−$45,000</td></tr>
+        <tr><td>Free-user cost</td><td class="num neg">−$675</td><td class="num neg">−$2,700</td><td class="num neg">−$13,500</td></tr>
         <tr><td>Fixed overhead</td><td class="num neg">−$150</td><td class="num neg">−$400</td><td class="num neg">−$1,500</td></tr>
-        <tr class="total"><td><span class="em">Estimated monthly profit</span></td><td class="num pos">~$314</td><td class="num pos">~$1,457</td><td class="num pos">~$7,785</td></tr>
-        <tr class="total"><td><span class="em">Annualized</span></td><td class="num pos">~$4K</td><td class="num pos">~$17K</td><td class="num pos">~$93K</td></tr>
+        <tr class="total"><td><span class="em">Estimated monthly profit</span></td><td class="num pos">~$1,889</td><td class="num pos">~$7,757</td><td class="num pos">~$39,285</td></tr>
+        <tr class="total"><td><span class="em">Annualized</span></td><td class="num pos">~$23K</td><td class="num pos">~$93K</td><td class="num pos">~$471K</td></tr>
       </tbody>
     </table>
   </div>
-  <p class="sub" style="margin-top:26px">Because the free tier is ~83% of total cost at 18:1, halving the
-    per-free-user cost is the highest-leverage change available. Side by side:</p>
+  <p class="sub" style="margin-top:26px">Profit is very sensitive to free-user cost at 18:1. Side by side:</p>
   <div class="panel" style="margin-top:10px">
     <table>
       <thead><tr><th>Monthly profit by free-user cost (18:1)</th><th class="num">250 paid</th><th class="num">1,000 paid</th><th class="num">5,000 paid</th></tr></thead>
       <tbody>
-        <tr><td>Free user @ <b>$0.50</b> — today's assumption</td><td class="num">~$314</td><td class="num">~$1,457</td><td class="num">~$7,785</td></tr>
-        <tr><td>Free user @ <b>$0.25</b> — optimized</td><td class="num pos">~$1,439</td><td class="num pos">~$5,957</td><td class="num pos">~$30,285</td></tr>
-        <tr class="total"><td>Improvement</td><td class="num pos">~4.6×</td><td class="num pos">~4.1×</td><td class="num pos">~3.9×</td></tr>
-        <tr><td style="color:var(--mut2)">Annualized @ $0.25</td><td class="num" style="color:var(--mut2)">~$17K</td><td class="num" style="color:var(--mut2)">~$71K</td><td class="num" style="color:var(--mut2)">~$363K</td></tr>
+        <tr><td style="color:var(--mut2)">Free user @ <b>$0.50</b> — June 2026 assumption</td><td class="num" style="color:var(--mut2)">~$314</td><td class="num" style="color:var(--mut2)">~$1,457</td><td class="num" style="color:var(--mut2)">~$7,785</td></tr>
+        <tr><td>Free user @ <b>$0.30</b> — heavier AI use than modelled</td><td class="num">~$1,214</td><td class="num">~$5,057</td><td class="num">~$25,785</td></tr>
+        <tr class="total"><td>Free user @ <b>$0.15</b> — current estimate</td><td class="num pos">~$1,889</td><td class="num pos">~$7,757</td><td class="num pos">~$39,285</td></tr>
+        <tr><td>Free user @ <b>$0.05</b> — AI on free-tier keys</td><td class="num pos">~$2,564</td><td class="num pos">~$10,457</td><td class="num pos">~$52,785</td></tr>
       </tbody>
     </table>
   </div>
   <div class="note">Before taxes and any owner salary. Gross margins are healthy (<b>Creator 77%, Pro 73%</b>),
-    but at <b>18 free users per paid user</b> the free tier is the dominant cost — at $0.50 each it eats
-    <b>~83% of paid gross margin</b>. Because almost all the cost lives in the free tier, halving it
-    <b>~4×s net profit</b> (the paid side barely moves). Getting free-user cost to <b>$0.25</b> is the single
-    most important lever — see §6.</div>
+    and at <b>$0.15 per free user</b> the free tier eats <b>~25% of paid gross margin</b> at 18:1 (it was ~83% at the
+    old $0.50 assumption). The biggest remaining risk is AI abuse within the daily cap (§4b), not normal usage.
+    Paid-tier costs in §4 still use June figures and don't include the server-side export renderer yet.</div>
 
   <!-- ───────────────────────── COST MINIMIZATION ───────────────────────── -->
   <h2><span class="num">6.</span>How to minimize cost</h2>

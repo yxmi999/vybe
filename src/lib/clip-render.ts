@@ -236,6 +236,8 @@ export interface FfmpegArgs {
   zoom: number;
   zoomKeys: ZoomKeyframe[];
   zoomSmooth: boolean;
+  zoomX?: number;       // zoom focus 0..100 (undefined = follow cropX, legacy)
+  zoomY?: number;       // zoom focus 0..100 (undefined = centered)
   blurFill: boolean;    // fit whole video into the aspect, pad with a blurred copy
   split?: SplitConfig | null; // multi-panel split screen (replaces crop/zoom; excludes blurFill)
   introText: string;
@@ -271,6 +273,23 @@ export interface FfmpegArgs {
   watermark: boolean;           // burn in the brand watermark (free tier)
   tempFiles: string[];          // scratch files (e.g. a generated .ass) for the caller to clean up
   clips?: Clip[];               // non-destructive timeline cuts (2+ = concat pre-pass; see below)
+}
+
+// Untrusted request numbers → 0..100 or undefined.
+function finitePct(v: unknown): number | undefined {
+  return typeof v === "number" && isFinite(v) ? Math.max(0, Math.min(100, v)) : undefined;
+}
+// Zoom keyframes from the request: keep only numeric fields (they are
+// interpolated into an FFmpeg expression).
+function sanitizeZoomKeys(keys: unknown): ZoomKeyframe[] {
+  if (!Array.isArray(keys)) return [];
+  return keys
+    .filter((k) => k && typeof k.time === "number" && isFinite(k.time) && typeof k.z === "number" && isFinite(k.z))
+    .slice(0, 400)
+    .map((k) => ({
+      time: k.time, z: Math.max(1, Math.min(3, k.z)), x: finitePct(k.x), y: finitePct(k.y),
+      ease: (["smooth", "linear", "cut"] as const).find((e) => e === k.ease),
+    }));
 }
 
 // One render job = one semaphore slot, even though a job may run several
@@ -337,7 +356,7 @@ export function runFfmpeg(args: FfmpegArgs): Promise<void> {
 async function runFfmpegNow(args: FfmpegArgs): Promise<void> {
   const {
     inputPath, outputPath, srcW, srcH, fps, trimStart, trimEnd, duration,
-    caption, captionX, captionY, captionSize, textStyle, customFont, aspect, cropX, cropKeys, cropSmooth, zoom, zoomKeys, zoomSmooth, blurFill,
+    caption, captionX, captionY, captionSize, textStyle, customFont, aspect, cropX, cropKeys, cropSmooth, zoom, zoomKeys, zoomSmooth, zoomX, zoomY, blurFill,
     introText, outroText, subtitles, subtitleStyle, subtitleHighlight, subtitleX, subtitleY, subtitleSize, subtitleLook, musicPath, musicVolume, musicDuration, videoVolume, speed, brightness, contrast, videoPitch,
     saturation, colorFilter, mirror, fadeIn, fadeOut,
     vignette, effects, volumeKeys, loudnorm, captionStart, captionEnd, assets,
@@ -375,7 +394,7 @@ async function runFfmpegNow(args: FfmpegArgs): Promise<void> {
 
   // ── Build video filter chain (crop / scale / zoom / eq / speed) ─────────────
   const { filters: builtV, outW, outH } = buildVideoFilters({
-    srcW, srcH, fps, aspect, cropX, cropKeys, cropSmooth, zoom, zoomKeys, zoomSmooth,
+    srcW, srcH, fps, aspect, cropX, cropKeys, cropSmooth, zoom, zoomKeys, zoomSmooth, zoomX, zoomY,
     trimStart, brightness, contrast, speed,
     saturation, colorFilter, mirror, fadeIn, fadeOut, trimEnd,
     effects, vignette, maxShortSide, split,
@@ -771,6 +790,8 @@ export type RenderClipInput = {
   zoom?: number;
   zoomKeys?: ZoomKeyframe[];
   zoomSmooth?: boolean;
+  zoomX?: number;
+  zoomY?: number;
   introText?: string;
   outroText?: string;
   subtitles?: Subtitle[];
@@ -833,6 +854,8 @@ export async function renderClip(input: RenderClipInput): Promise<{ url: string 
     zoom         = 1,
     zoomKeys     = [],
     zoomSmooth   = true,
+    zoomX,
+    zoomY,
     introText    = "",
     outroText    = "",
     subtitles    = [],
@@ -976,7 +999,8 @@ export async function renderClip(input: RenderClipInput): Promise<{ url: string 
       textStyle: cleanStyle,
       customFont: await resolveCustomFont(cleanStyle.customFont, userId),
       aspect, cropX, cropKeys: cropKeys as CropKeyframe[], cropSmooth,
-      zoom, zoomKeys: zoomKeys as ZoomKeyframe[], zoomSmooth,
+      zoom, zoomKeys: sanitizeZoomKeys(zoomKeys), zoomSmooth,
+      zoomX: finitePct(zoomX), zoomY: finitePct(zoomY),
       blurFill: cropFill === "blur" && aspect !== "original",
       split,
       introText, outroText,

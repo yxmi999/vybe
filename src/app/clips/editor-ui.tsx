@@ -1,6 +1,6 @@
 "use client";
 // Small presentational primitives for the clip editor (extracted from page.tsx).
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { ChevronRight, X } from "lucide-react";
 import { TEXT_FONTS, type TextStyle } from "@/lib/clip-filters";
 import { ensureCustomFont } from "./fonts-client";
@@ -248,5 +248,57 @@ export function ShortcutsModal({ open, onClose }: { open: boolean; onClose: () =
         </ul>
       </div>
     </div>
+  );
+}
+
+/**
+ * Corner handle that resizes an on-video text block (caption / subtitles).
+ * Drag away from the text's center to grow it, toward it to shrink — the size
+ * scales with the pointer's distance from the center. Place it inside a
+ * `relative group/cap` element; it shows on hover (always on touch screens).
+ */
+export function ResizeHandle({ value, min, max, onChange, label }: {
+  value: number; min: number; max: number; onChange: (v: number) => void; label: string;
+}) {
+  const drag = useRef<{ cx: number; cy: number; d0: number; v0: number } | null>(null);
+  const [active, setActive] = useState(false);
+  const clamp = (v: number) => Math.round(Math.max(min, Math.min(max, v)) * 100) / 100;
+  return (
+    <span
+      role="slider" tabIndex={0} aria-label={label}
+      aria-valuemin={min} aria-valuemax={max} aria-valuenow={value}
+      title={`${label} — drag to resize`}
+      onPointerDown={(e) => {
+        e.stopPropagation(); e.preventDefault();
+        const box = (e.currentTarget.parentElement as HTMLElement).getBoundingClientRect();
+        const cx = box.left + box.width / 2, cy = box.top + box.height / 2;
+        drag.current = { cx, cy, d0: Math.max(8, Math.hypot(e.clientX - cx, e.clientY - cy)), v0: value };
+        e.currentTarget.setPointerCapture?.(e.pointerId);
+        setActive(true);
+      }}
+      onPointerMove={(e) => {
+        const d = drag.current;
+        if (!d) return;
+        e.stopPropagation();
+        onChange(clamp(d.v0 * Math.hypot(e.clientX - d.cx, e.clientY - d.cy) / d.d0));
+      }}
+      onPointerUp={(e) => {
+        drag.current = null; setActive(false);
+        e.currentTarget.releasePointerCapture?.(e.pointerId);
+      }}
+      onPointerCancel={() => { drag.current = null; setActive(false); }}
+      onDoubleClick={(e) => { e.stopPropagation(); onChange(clamp(1)); }}
+      onKeyDown={(e) => {
+        const step = e.key === "ArrowUp" || e.key === "ArrowRight" ? 0.05 : e.key === "ArrowDown" || e.key === "ArrowLeft" ? -0.05 : 0;
+        if (!step) return;
+        e.preventDefault(); e.stopPropagation();
+        onChange(clamp(value + step));
+      }}
+      className={`absolute -right-3 -bottom-3 z-10 w-6 h-6 flex items-center justify-center cursor-nwse-resize touch-none outline-none
+        transition-opacity ${active ? "opacity-100" : "opacity-0 group-hover/cap:opacity-100 focus-visible:opacity-100 [@media(hover:none)]:opacity-100"}`}
+      style={{ fontSize: 0, WebkitTextStroke: 0, textShadow: "none" }}
+    >
+      <span className="w-3 h-3 rounded-sm bg-white border-2 border-violet-500 shadow-[0_1px_3px_rgba(0,0,0,0.5)]" />
+    </span>
   );
 }

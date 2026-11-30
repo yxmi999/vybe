@@ -18,7 +18,65 @@ export const ASPECT_KEYS: AspectKey[] = ["original", "9:16", "1:1", "4:5", "16:9
 
 // time = source-relative seconds; x = 0..100 horizontal position; z = zoom factor (>=1)
 export type CropKeyframe = { id?: string; time: number; x: number };
-export type ZoomKeyframe = { id?: string; time: number; z: number };
+// x/y (optional) = zoom focus point at that keyframe, 0..100 % of the frame
+// (0,0 = top-left). Missing = the static zoomX/zoomY focus.
+// ease (optional) = how to move from THIS key to the next one:
+//   smooth = ease-in-out, linear = constant speed, cut = hold then jump.
+// Missing = the track-wide zoomSmooth (true → linear, false → cut).
+export type ZoomEase = "smooth" | "linear" | "cut";
+export const ZOOM_EASES: ZoomEase[] = ["smooth", "linear", "cut"];
+export type ZoomKeyframe = { id?: string; time: number; z: number; x?: number; y?: number; ease?: ZoomEase };
+export const ZOOM_MAX = 3;
+
+// Progress 0..1 through a segment → eased progress. Must match easedExpr().
+function easeProgress(f: number, e: ZoomEase): number {
+  if (e === "cut") return 0;
+  if (e === "smooth") return f * f * (3 - 2 * f);
+  return f;
+}
+
+/** Zoom level + focus at time `t` along a keyframe track (preview side). */
+export function zoomStateAt(
+  keys: ZoomKeyframe[], t: number,
+  d: { zoom: number; x: number; y: number; smooth: boolean },
+): { z: number; x: number; y: number } {
+  if (keys.length === 0) return { z: d.zoom, x: d.x, y: d.y };
+  const ks = [...keys].sort((a, b) => a.time - b.time);
+  const val = (k: ZoomKeyframe) => ({ z: k.z, x: k.x ?? d.x, y: k.y ?? d.y });
+  if (t <= ks[0].time) return val(ks[0]);
+  const last = ks[ks.length - 1];
+  if (t >= last.time) return val(last);
+  for (let i = 0; i < ks.length - 1; i++) {
+    const a = ks[i], b = ks[i + 1];
+    if (t >= a.time && t <= b.time) {
+      const e = a.ease ?? (d.smooth ? "linear" : "cut");
+      const p = easeProgress((t - a.time) / ((b.time - a.time) || 1), e);
+      const A = val(a), B = val(b);
+      return { z: A.z + (B.z - A.z) * p, x: A.x + (B.x - A.x) * p, y: A.y + (B.y - A.y) * p };
+    }
+  }
+  return val(last);
+}
+
+// Like pieceExpr but each segment carries its own ease (see easeProgress).
+function easedExpr(keys: { T: number; V: number; E: ZoomEase }[], tv: string): string {
+  if (keys.length === 1) return keys[0].V.toFixed(4);
+  let e = keys[keys.length - 1].V.toFixed(4);
+  for (let i = keys.length - 2; i >= 0; i--) {
+    const a = keys[i], b = keys[i + 1];
+    const dt = (b.T - a.T) || 0.0001;
+    const dv = b.V - a.V;
+    let seg: string;
+    if (a.E === "cut" || Math.abs(dv) < 1e-6) seg = a.V.toFixed(4);
+    else {
+      const f = `((${tv}-${a.T.toFixed(3)})/${dt.toFixed(3)})`;
+      const p = a.E === "smooth" ? `(${f}*${f}*(3-2*${f}))` : f;
+      seg = `(${a.V.toFixed(4)}+(${dv.toFixed(4)})*${p})`;
+    }
+    e = `if(between(${tv},${a.T.toFixed(3)},${b.T.toFixed(3)}),${seg},${e})`;
+  }
+  return `if(lt(${tv},${keys[0].T.toFixed(3)}),${keys[0].V.toFixed(4)},${e})`;
+}
 
 const even = (n: number) => {
   const r = Math.round(n);
@@ -421,6 +479,10 @@ export type FilterOpts = {
   aspect: AspectKey;
   cropX: number; cropKeys: CropKeyframe[]; cropSmooth: boolean;
   zoom: number; zoomKeys: ZoomKeyframe[]; zoomSmooth: boolean;
+  // Zoom focus point, 0..100 % of the (cropped) frame. The frame point under
+  // the focus stays put while zooming in. Undefined zoomX = legacy behavior
+  // (follow the crop position); undefined zoomY = vertically centered.
+  zoomX?: number; zoomY?: number;
   trimStart: number;
   brightness: number; contrast: number; speed: number;
   saturation?: number;            // -50..50, 0 = unchanged
@@ -491,15 +553,18 @@ export function buildVideoFilters(o: FilterOpts): { filters: string[]; outW: num
   }
 
   if (zoomActive) {
-    const fxStatic = Math.max(0, Math.min(1, o.cropX / 100));
+    const clamp01 = (v: number) => Math.max(0, Math.min(1, v));
+    const legacyFollowCrop = o.zoomX == null;
+    const fxStatic = clamp01((o.zoomX ?? o.cropX) / 100);
+    const fyStatic = clamp01((o.zoomY ?? 50) / 100);
     if (o.zoomKeys.length === 0) {
-      // Constant zoom: crop a smaller window centered on the crop position, then
+      // Constant zoom: crop a smaller window around the focus point, then
       // upscale back to full size. Pure numeric math — no time expressions needed.
       const z = Math.max(1, o.zoom);
       const cw = even(outW / z);
       const ch = even(outH / z);
       const x = Math.round((outW - cw) * fxStatic);
-      const y = Math.round((outH - ch) / 2);
+      const y = Math.round((outH - ch) * fyStatic);
       filters.push(`crop=${cw}:${ch}:${x}:${y}`, `scale=${outW}:${outH}:flags=bicubic`);
     } else {
       // Time-keyframed zoom via zoompan. The ramp is driven by clip time, but
@@ -508,18 +573,33 @@ export function buildVideoFilters(o: FilterOpts): { filters: string[]; outW: num
       // clip time = on/fps, so we use that as the time variable.
       const zfps = o.fps || 30;
       const tv = `(on/${zfps})`;
-      const zk = o.zoomKeys
-        .map((k) => ({ T: Math.max(0, k.time - o.trimStart), V: Math.max(1, k.z) }))
-        .sort((a, b) => a.T - b.T);
-      const zExpr = pieceExpr(zk, o.zoomSmooth, tv, Math.max(1, o.zoom));
-      // Zoom focus follows the crop position horizontally; vertically centered.
-      const ck = o.cropKeys
-        .map((k) => ({ T: Math.max(0, k.time - o.trimStart), V: Math.max(0, Math.min(1, k.x / 100)) }))
-        .sort((a, b) => a.T - b.T);
-      const fxExpr = ck.length ? pieceExpr(ck, o.cropSmooth, tv, o.cropX / 100) : fxStatic.toFixed(4);
-      const z = `max(1,${zExpr})`;
+      const sortedZ = [...o.zoomKeys].sort((a, b) => a.time - b.time);
+      const dfltEase: ZoomEase = o.zoomSmooth ? "linear" : "cut";
+      const track = (pick: (k: ZoomKeyframe) => number) =>
+        easedExpr(sortedZ.map((k) => ({ T: Math.max(0, k.time - o.trimStart), V: pick(k), E: k.ease ?? dfltEase })), tv);
+      const zExpr = track((k) => Math.max(1, Math.min(ZOOM_MAX, k.z)));
+      // Focus point: per-keyframe x/y when the keys carry one (moves with the
+      // zoom ramp), else the static focus. Legacy callers with no zoomX keep
+      // the old behavior — horizontal focus follows the crop position.
+      const keyed = o.zoomKeys.some((k) => k.x != null || k.y != null);
+      let fxExpr: string, fyExpr: string;
+      if (keyed) {
+        fxExpr = track((k) => clamp01((k.x ?? fxStatic * 100) / 100));
+        fyExpr = track((k) => clamp01((k.y ?? fyStatic * 100) / 100));
+      } else if (legacyFollowCrop && o.cropKeys.length) {
+        const ck = o.cropKeys
+          .map((k) => ({ T: Math.max(0, k.time - o.trimStart), V: clamp01(k.x / 100) }))
+          .sort((a, b) => a.T - b.T);
+        fxExpr = pieceExpr(ck, o.cropSmooth, tv, o.cropX / 100);
+        fyExpr = fyStatic.toFixed(4);
+      } else {
+        fxExpr = fxStatic.toFixed(4);
+        fyExpr = fyStatic.toFixed(4);
+      }
+      // x/y read zoompan's own `zoom` variable (this frame's computed z), so the
+      // z expression — long for recorded moves — appears only once.
       filters.push(
-        `zoompan=z='${z}':x='(iw-iw/(${z}))*(${fxExpr})':y='(ih-ih/(${z}))/2':d=1:s=${outW}x${outH}:fps=${zfps}`
+        `zoompan=z='max(1,${zExpr})':x='(iw-iw/zoom)*(${fxExpr})':y='(ih-ih/zoom)*(${fyExpr})':d=1:s=${outW}x${outH}:fps=${zfps}`
       );
     }
   }
