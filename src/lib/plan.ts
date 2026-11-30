@@ -158,6 +158,17 @@ export function quotaMessage(q: QuotaStatus): string {
     + `Upgrade to Creator for unlimited clips, or wait until next month.`;
 }
 
+// JSON body for a blocked request. `code` lets the client show the upgrade /
+// verify-email dialog instead of a raw error string (see lib/plan-limit.ts).
+export function quotaBody(q: QuotaStatus) {
+  return {
+    error: quotaMessage(q),
+    code: q.needsVerification ? "verify_email" : "plan_limit",
+    used: q.used,
+    limit: Number.isFinite(q.limit) ? q.limit : null,
+  };
+}
+
 // Insert a ledger row for a stored clip. Sets an expiry for plans with a TTL so
 // the cleanup job can reclaim the storage later. Never throws.
 export async function recordClip(opts: {
@@ -215,10 +226,10 @@ export const MEDIA_TTL_DAYS = 30; // free-tier post attachments live long enough
 export async function checkSideUploadAllowance(
   userId: number,
   kind: "export" | "media",
-): Promise<{ allowed: boolean; message: string }> {
+): Promise<{ allowed: boolean; message: string; code?: "plan_limit" | "verify_email" }> {
   const limit = limitsFor(await getUserPlan(userId)).clipsPerMonth;
   if (!Number.isFinite(limit)) return { allowed: true, message: "" };
-  if (!isDesktop() && !(await isEmailVerified(userId))) return { allowed: false, message: VERIFY_MESSAGE };
+  if (!isDesktop() && !(await isEmailVerified(userId))) return { allowed: false, message: VERIFY_MESSAGE, code: "verify_email" };
   const cap = kind === "export" ? limit * FREE_EXPORTS_PER_CLIP : FREE_MEDIA_PER_MONTH;
   try {
     const res = await client.execute({
@@ -234,6 +245,7 @@ export async function checkSideUploadAllowance(
   }
   return {
     allowed: false,
+    code: "plan_limit",
     message: kind === "export"
       ? `You've reached the Free plan limit of ${cap} exports this month. Upgrade to Creator for unlimited exports.`
       : `You've reached the Free plan limit of ${cap} post attachments this month. Upgrade to Creator for unlimited uploads.`,

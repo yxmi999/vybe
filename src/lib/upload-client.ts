@@ -6,6 +6,7 @@
 //   • Local dev / desktop app: posts to the existing upload routes, which
 //     store the file on disk.
 "use client";
+import { handlePlanLimit } from "./plan-limit";
 
 export type UploadKind = "upload" | "export" | "media";
 
@@ -27,6 +28,15 @@ const safeName = (name: string) => name.replace(/[^a-zA-Z0-9._-]/g, "_").slice(-
  * Throws with a readable message on failure.
  */
 export async function uploadFile(file: File | Blob, kind: UploadKind, name = (file as File).name ?? "file"): Promise<string> {
+  try {
+    return await doUpload(file, kind, name);
+  } catch (e) {
+    handlePlanLimit(e); // quota hit → upgrade dialog (the caller still gets the error)
+    throw e;
+  }
+}
+
+async function doUpload(file: File | Blob, kind: UploadKind, name: string): Promise<string> {
   if (await directAvailable()) {
     const { upload } = await import("@vercel/blob/client");
     const blob = await upload(`${kind}/${Date.now()}-${safeName(name)}`, file, {

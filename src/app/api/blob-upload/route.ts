@@ -13,7 +13,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { handleUpload, type HandleUploadBody } from "@vercel/blob/client";
 import { getServerSession } from "@/lib/auth";
-import { checkClipQuota, checkSideUploadAllowance, MEDIA_TTL_DAYS, quotaMessage, recordClip } from "@/lib/plan";
+import { checkClipQuota, checkSideUploadAllowance, MEDIA_TTL_DAYS, quotaBody, recordClip } from "@/lib/plan";
 
 export const maxDuration = 60;
 
@@ -25,6 +25,10 @@ const KINDS: Kind[] = ["upload", "export", "media"];
 
 export async function GET() {
   return NextResponse.json({ direct: !!process.env.BLOB_READ_WRITE_TOKEN });
+}
+
+class LimitError extends Error {
+  constructor(public body: { error: string; code?: string }) { super(body.error); }
 }
 
 export async function POST(req: NextRequest) {
@@ -47,11 +51,11 @@ export async function POST(req: NextRequest) {
         } catch { /* default */ }
         if (kind === "upload") {
           const quota = await checkClipQuota(session.userId);
-          if (!quota.allowed) throw new Error(quotaMessage(quota));
+          if (!quota.allowed) throw new LimitError(quotaBody(quota));
         } else {
           // The client picks the kind, so the quota-free kinds get their own cap.
           const side = await checkSideUploadAllowance(session.userId, kind);
-          if (!side.allowed) throw new Error(side.message);
+          if (!side.allowed) throw new LimitError({ error: side.message, code: side.code });
         }
         return {
           allowedContentTypes: ["video/*", "audio/*", "image/*"],
@@ -75,6 +79,8 @@ export async function POST(req: NextRequest) {
     });
     return NextResponse.json(result);
   } catch (err) {
+    // Quota hits get a 403 + code so the client opens the upgrade dialog.
+    if (err instanceof LimitError) return NextResponse.json(err.body, { status: 403 });
     const message = err instanceof Error ? err.message : "Upload failed";
     return NextResponse.json({ error: message }, { status: message === "Unauthorized" ? 401 : 400 });
   }

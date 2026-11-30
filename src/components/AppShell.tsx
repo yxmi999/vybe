@@ -2,6 +2,7 @@
 import { usePathname } from "next/navigation";
 import Sidebar from "./Sidebar";
 import VerifyEmailBanner from "./VerifyEmailBanner";
+import PlanLimitModal from "./PlanLimitModal";
 
 // Standalone pages (no sidebar). Public legal pages must also be listed in
 // PUBLIC_PREFIXES in src/proxy.ts.
@@ -22,6 +23,7 @@ export default function AppShell({ children }: { children: React.ReactNode }) {
         <VerifyEmailBanner />
         {children}
       </main>
+      <PlanLimitModal />
     </div>
   );
 }

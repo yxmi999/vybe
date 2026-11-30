@@ -38,6 +38,7 @@ import { styleLook } from "@/lib/clip-style";
 import { TextStyleEditor } from "./TextStyleEditor";
 import { DEFAULT_SUBTITLE_LOOK, sanitizeSubtitleLook, chunkWindows, caseWord, ACTIVE_SCALE, type SubtitleLook } from "@/lib/subtitle-look";
 import { uploadFile } from "@/lib/upload-client";
+import { handlePlanLimit, isPlanLimitError } from "@/lib/plan-limit";
 import { SFX_LIBRARY, SFX_KEYS, type SfxKey } from "@/lib/sfx-library";
 import { saveEditSession, loadEditSession } from "@/lib/edit-session";
 
@@ -2537,7 +2538,17 @@ function ClipsInner() {
         </div>
 
         {/* Error */}
-        {fetchError && (
+        {fetchError && isPlanLimitError(fetchError) && (
+          <button type="button" onClick={() => handlePlanLimit(fetchError)}
+            className="flex items-center gap-1.5 text-[12px] font-medium text-violet-200 bg-violet-500/[0.12] hover:bg-violet-500/[0.2]
+              border border-violet-400/25 rounded-lg px-2.5 h-9 flex-shrink-0 order-last sm:order-none transition-colors">
+            <Sparkles size={13} className="flex-shrink-0" />
+            <span>Monthly limit reached</span>
+            <span className="text-violet-300/70">·</span>
+            <span className="underline underline-offset-2">Upgrade</span>
+          </button>
+        )}
+        {fetchError && !isPlanLimitError(fetchError) && (
           <div className="flex items-center gap-1.5 text-[12px] text-red-300 bg-red-500/[0.08] border border-red-500/20
             rounded-lg px-2.5 h-9 max-w-full sm:max-w-[260px] flex-shrink-0 order-last sm:order-none">
             <AlertCircle size={13} className="flex-shrink-0" />
@@ -2866,7 +2877,22 @@ function ClipsInner() {
                       className="absolute inset-0 w-full h-full object-cover opacity-[0.15] pointer-events-none" />
                   )}
                   <div className="relative z-10 flex flex-col items-center gap-2 px-6 text-center">
-                    {saveError ? (
+                    {saveError && isPlanLimitError(saveError) ? (
+                      <>
+                        <div className="w-11 h-11 rounded-2xl flex items-center justify-center bg-violet-500/15 border border-violet-400/30 text-violet-300">
+                          <Sparkles size={20} />
+                        </div>
+                        <p className="text-[14px] font-semibold text-white/90">You&apos;ve used all your free clips this month</p>
+                        <p className="text-[12px] text-white/45 max-w-[300px] leading-relaxed">
+                          Upgrade to Creator for unlimited clips, or come back when your monthly allowance resets.
+                        </p>
+                        <button type="button" onClick={() => handlePlanLimit(saveError)}
+                          className="mt-1 flex items-center gap-1.5 h-9 px-4 rounded-lg text-[12px] font-semibold text-white
+                            bg-gradient-to-b from-violet-500 to-violet-700 border border-violet-400/40 hover:from-violet-400 hover:to-violet-600 transition-all">
+                          <Zap size={13} className="fill-white" /> See upgrade options
+                        </button>
+                      </>
+                    ) : saveError ? (
                       <>
                         <AlertCircle size={22} className="text-red-400 flex-shrink-0" />
                         <p className="text-[12px] text-red-400/80 font-medium leading-relaxed max-w-[300px]">{saveError}</p>

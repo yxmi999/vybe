@@ -1,7 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { storeBuffer } from "@/lib/storage";
 import { getServerSession } from "@/lib/auth";
-import { checkClipQuota, checkSideUploadAllowance, quotaMessage, recordClip } from "@/lib/plan";
+import { checkClipQuota, checkSideUploadAllowance, quotaBody, recordClip } from "@/lib/plan";
 
 export const maxDuration = 300;
 
@@ -23,10 +23,10 @@ export async function POST(req: NextRequest) {
     const isExport = formData.get("kind") === "export";
     if (!isExport) {
       const quota = await checkClipQuota(session.userId);
-      if (!quota.allowed) return NextResponse.json({ error: quotaMessage(quota) }, { status: 403 });
+      if (!quota.allowed) return NextResponse.json(quotaBody(quota), { status: 403 });
     } else {
       const side = await checkSideUploadAllowance(session.userId, "export");
-      if (!side.allowed) return NextResponse.json({ error: side.message }, { status: 403 });
+      if (!side.allowed) return NextResponse.json({ error: side.message, code: side.code }, { status: 403 });
     }
 
     const ext = file.name.split(".").pop()?.toLowerCase() ?? "mp4";

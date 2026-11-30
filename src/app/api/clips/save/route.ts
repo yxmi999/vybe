@@ -5,7 +5,7 @@ import path from "path";
 import os from "os";
 import { storeTempFile } from "@/lib/storage";
 import { getServerSession } from "@/lib/auth";
-import { checkClipQuota, quotaMessage, recordClip } from "@/lib/plan";
+import { checkClipQuota, quotaBody, recordClip } from "@/lib/plan";
 
 // eslint-disable-next-line @typescript-eslint/no-require-imports
 const { create: createYtDlp } = require("yt-dlp-exec") as {
@@ -61,7 +61,7 @@ export async function POST(req: NextRequest) {
   if (!videoUrl && !clipPageUrl) return NextResponse.json({ error: "videoUrl or clipPageUrl required" }, { status: 400 });
 
   const quota = await checkClipQuota(session.userId);
-  if (!quota.allowed) return NextResponse.json({ error: quotaMessage(quota) }, { status: 403 });
+  if (!quota.allowed) return NextResponse.json(quotaBody(quota), { status: 403 });
 
   const res = await handleSave(videoUrl, clipPageUrl, title);
   try {

@@ -5,7 +5,7 @@ import os from "os";
 import { storeTempFile } from "@/lib/storage";
 import { parseRumbleUrl } from "@/lib/rumble";
 import { getServerSession } from "@/lib/auth";
-import { checkClipQuota, quotaMessage, recordClip } from "@/lib/plan";
+import { checkClipQuota, quotaBody, recordClip } from "@/lib/plan";
 import {
   extractTwitchVodSection, extractKickVodSection, extractYoutubeVodSection, extractRumbleVodSection,
   type ExtractOpts,
@@ -269,7 +269,7 @@ export async function POST(req: NextRequest) {
   // Loading a clip into the editor (manual or from the auto-clipper) is the main
   // way new clips enter, so it counts toward the monthly cap.
   const quota = await checkClipQuota(session.userId);
-  if (!quota.allowed) return NextResponse.json({ error: quotaMessage(quota) }, { status: 403 });
+  if (!quota.allowed) return NextResponse.json(quotaBody(quota), { status: 403 });
 
   const res = await handleFetch(url);
   try {

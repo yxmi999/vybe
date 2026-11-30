@@ -24,7 +24,7 @@ export async function POST(req: NextRequest) {
   }
 
   const side = await checkSideUploadAllowance(session.userId, "media");
-  if (!side.allowed) return NextResponse.json({ error: side.message }, { status: 403 });
+  if (!side.allowed) return NextResponse.json({ error: side.message, code: side.code }, { status: 403 });
 
   try {
     const name = req.nextUrl.searchParams.get("name") ?? "upload";

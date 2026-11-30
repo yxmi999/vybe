@@ -7,7 +7,7 @@ import { extractVodSection, type VodPlatform } from "@/lib/vod-extract";
 import { renderClip } from "@/lib/clip-render";
 import { slotsForClips } from "@/lib/auto-pilot";
 import { safeTimeZone, zonedTimeToUtc } from "@/lib/timezone";
-import { checkClipQuota, quotaMessage } from "@/lib/plan";
+import { checkClipQuota, quotaBody } from "@/lib/plan";
 import { resolveStyle } from "@/lib/style-store";
 import { buildStyledRender } from "@/lib/styled-render";
 
@@ -75,7 +75,7 @@ export async function POST(req: NextRequest) {
 
   // Monthly clip cap — each produced clip is ledgered by renderClip below.
   const quota = await checkClipQuota(session.userId);
-  if (!quota.allowed) return NextResponse.json({ error: quotaMessage(quota) }, { status: 403 });
+  if (!quota.allowed) return NextResponse.json(quotaBody(quota), { status: 403 });
   const remaining = Number.isFinite(quota.limit) ? quota.limit - quota.used : Infinity;
 
   const style = await resolveStyle(session.userId, styleRef);
@@ -84,7 +84,7 @@ export async function POST(req: NextRequest) {
   const auto = clipLen == null || clipLen === "auto" || clipLen === "full";
   const len = auto ? AUTO_RAW_WINDOW : Math.max(10, Math.min(180, Math.round(Number(clipLen))));
   const want = Math.min(moments.length, MAX_BATCH, remaining);
-  if (want <= 0) return NextResponse.json({ error: quotaMessage(quota) }, { status: 403 });
+  if (want <= 0) return NextResponse.json(quotaBody(quota), { status: 403 });
 
   // First slot is at/after the chosen start date, never in the past.
   // startDate and postTimes are the user's wall clock in `tz` (server is UTC).
