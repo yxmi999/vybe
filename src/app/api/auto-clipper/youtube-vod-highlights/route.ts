@@ -3,6 +3,7 @@ import { getServerSession } from "@/lib/auth";
 import { getVideoInfo, scanLiveChat, type HeatmapPoint, type ChatBuckets } from "@/lib/youtube";
 import { smooth, pickPeaks, parseKeywords, KEYWORD_WEIGHT } from "@/lib/chat-highlights";
 import { applyKeywordVerification } from "@/lib/keyword-verify";
+import { aiRateLimit } from "@/lib/ai-limit";
 
 export const maxDuration = 300;
 
@@ -68,6 +69,8 @@ function chatMoments(buckets: ChatBuckets, want: number) {
 export async function POST(req: NextRequest) {
   const session = await getServerSession();
   if (!session) return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+  const aiLimited = await aiRateLimit(session.userId);
+  if (aiLimited) return aiLimited;
 
   const { videoId, count = 10, keywords } = await req.json();
   const vid = String(videoId ?? "").trim();

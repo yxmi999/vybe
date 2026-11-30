@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { getServerSession } from "@/lib/auth";
 import { runEditAgent, EditAgentError, type ClipMeta } from "@/lib/edit-agent";
+import { aiRateLimit } from "@/lib/ai-limit";
 
 // Natural-language AI editor. The model works as a tool-using agent over the
 // editor's own tools (see lib/edit-agent.ts) and returns a PARTIAL edit object
@@ -8,6 +9,8 @@ import { runEditAgent, EditAgentError, type ClipMeta } from "@/lib/edit-agent";
 export async function POST(req: NextRequest) {
   const session = await getServerSession();
   if (!session) return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+  const aiLimited = await aiRateLimit(session.userId);
+  if (aiLimited) return aiLimited;
 
   const { prompt, clip, currentState, transcript, videoUrl } = await req.json().catch(() => ({})) as {
     prompt?: string;

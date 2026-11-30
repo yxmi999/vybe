@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from "next/server";
 import { getServerSession } from "@/lib/auth";
 import { planAutoEdit, AutoEditError, type ClipMeta } from "@/lib/auto-edit";
 import { parseInlineStyle, resolveStyle } from "@/lib/style-store";
+import { aiRateLimit } from "@/lib/ai-limit";
 
 export const maxDuration = 120;
 
@@ -12,6 +13,8 @@ export const maxDuration = 120;
 export async function POST(req: NextRequest) {
   const session = await getServerSession();
   if (!session) return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+  const aiLimited = await aiRateLimit(session.userId);
+  if (aiLimited) return aiLimited;
 
   const body = await req.json().catch(() => ({})) as {
     videoUrl?: string;

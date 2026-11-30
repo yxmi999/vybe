@@ -1,4 +1,5 @@
 import type { NextConfig } from "next";
+import { PHASE_DEVELOPMENT_SERVER } from "next/constants";
 
 // Desktop build (desktop/build.mjs sets VYBE_DESKTOP_BUILD=1): a self-contained
 // "standalone" server the Electron app runs locally. Its node_modules are
@@ -56,4 +57,22 @@ const nextConfig: NextConfig = {
   },
 };
 
-export default nextConfig;
+// Local dev only. This project lives on a spinning hard drive (D:), which also
+// holds the Windows pagefile. Turbopack's on-disk dev cache (on by default in
+// Next 16) spent ~96 s hammering that disk after the first page compile, and
+// once RAM ran short Windows had to page to the same busy disk, so the whole
+// PC froze. Skipping the disk cache and capping Turbopack's memory keeps a
+// heavy compile from taking the machine down. Builds (Vercel) are unaffected.
+const DEV_MEMORY_LIMIT_GB = Number(process.env.TURBOPACK_MEMORY_LIMIT_GB) || 4;
+
+export default function config(phase: string): NextConfig {
+  if (phase !== PHASE_DEVELOPMENT_SERVER) return nextConfig;
+  return {
+    ...nextConfig,
+    experimental: {
+      ...nextConfig.experimental,
+      turbopackFileSystemCacheForDev: false,
+      turbopackMemoryLimit: DEV_MEMORY_LIMIT_GB * 1024 ** 3,
+    },
+  };
+}

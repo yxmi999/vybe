@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { getServerSession } from "@/lib/auth";
 import { analyzeReference, StyleAnalyzeError } from "@/lib/style-analyze";
+import { aiRateLimit } from "@/lib/ai-limit";
 
 export const maxDuration = 180;
 
@@ -15,6 +16,8 @@ const MAX_UPLOAD = 200 * 1024 * 1024;
 export async function POST(req: NextRequest) {
   const session = await getServerSession();
   if (!session) return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+  const aiLimited = await aiRateLimit(session.userId);
+  if (aiLimited) return aiLimited;
 
   try {
     let result;

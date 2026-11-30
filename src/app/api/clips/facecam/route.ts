@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from "next/server";
 import { getServerSession } from "@/lib/auth";
 import { detectFacecamInFrames, detectFacecamInImage, facecamAvailable } from "@/lib/facecam";
 import { aiFailure } from "@/lib/ai";
+import { aiRateLimit } from "@/lib/ai-limit";
 
 // POST /api/clips/facecam — find the streamer's webcam overlay.
 // Body: { images: ["data:image/jpeg;base64,…", …] } (1–5 frames grabbed in the
@@ -27,6 +28,8 @@ function decodeDataUrl(s: unknown): Buffer | null {
 export async function POST(req: NextRequest) {
   const session = await getServerSession();
   if (!session) return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+  const aiLimited = await aiRateLimit(session.userId);
+  if (aiLimited) return aiLimited;
   if (!facecamAvailable()) {
     return NextResponse.json({ error: "AI isn't configured. Add GOOGLE_GENERATIVE_AI_API_KEY to .env.local." }, { status: 500 });
   }

@@ -3,6 +3,7 @@ import { getServerSession } from "@/lib/auth";
 import { parseRumbleUrl, getRumbleMediaUrls, scanLoudness } from "@/lib/rumble";
 import { smooth, pickPeaks, parseKeywords } from "@/lib/chat-highlights";
 import { applyKeywordVerification } from "@/lib/keyword-verify";
+import { aiRateLimit } from "@/lib/ai-limit";
 
 export const maxDuration = 300;
 
@@ -12,6 +13,8 @@ export const maxDuration = 300;
 export async function POST(req: NextRequest) {
   const session = await getServerSession();
   if (!session) return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+  const aiLimited = await aiRateLimit(session.userId);
+  if (aiLimited) return aiLimited;
 
   const { videoUrl, durationSec, count = 10, keywords } = await req.json();
   const url = parseRumbleUrl(String(videoUrl ?? ""));

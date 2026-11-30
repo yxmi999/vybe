@@ -11,6 +11,7 @@ import { unlink, readFile } from "fs/promises";
 import { resolveToTempFile, storeBuffer } from "@/lib/storage";
 import { GEMINI_MODELS, isTransient, aiFailure } from "@/lib/ai";
 import { escapeDrawtext, styleDrawOptions, DEFAULT_TEXT_STYLE, TEXT_FONTS, fontfileOpt } from "@/lib/clip-filters";
+import { aiRateLimit } from "@/lib/ai-limit";
 
 // AI cover/thumbnail generator: the model SEES sampled frames + the transcript,
 // picks the single most scroll-stopping frame for a vertical cover, and writes a
@@ -139,6 +140,8 @@ A great cover frame shows a clear, expressive human face or a dramatic peak mome
 export async function POST(req: NextRequest) {
   const session = await getServerSession();
   if (!session) return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+  const aiLimited = await aiRateLimit(session.userId);
+  if (aiLimited) return aiLimited;
 
   if (!process.env.GOOGLE_GENERATIVE_AI_API_KEY) {
     return NextResponse.json(

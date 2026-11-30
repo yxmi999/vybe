@@ -8,6 +8,7 @@ import os from "os";
 import { unlink, readFile } from "fs/promises";
 import { resolveToTempFile } from "@/lib/storage";
 import { GEMINI_MODELS, isTransient, aiFailure } from "@/lib/ai";
+import { aiRateLimit } from "@/lib/ai-limit";
 
 // eslint-disable-next-line @typescript-eslint/no-require-imports
 const { path: ffmpegPath } = require("@ffmpeg-installer/ffmpeg") as { path: string };
@@ -86,6 +87,8 @@ async function extractFrames(videoPath: string, start: number, end: number): Pro
 export async function POST(req: NextRequest) {
   const session = await getServerSession();
   if (!session) return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+  const aiLimited = await aiRateLimit(session.userId);
+  if (aiLimited) return aiLimited;
 
   if (!process.env.GOOGLE_GENERATIVE_AI_API_KEY) {
     return NextResponse.json(

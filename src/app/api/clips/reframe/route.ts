@@ -9,6 +9,7 @@ import { unlink, readFile } from "fs/promises";
 import { resolveToTempFile } from "@/lib/storage";
 import { GEMINI_MODELS, isTransient, aiFailure } from "@/lib/ai";
 import { ASPECTS, cropWindow, type AspectKey } from "@/lib/clip-filters";
+import { aiRateLimit } from "@/lib/ai-limit";
 
 // eslint-disable-next-line @typescript-eslint/no-require-imports
 const { path: ffmpegPath } = require("@ffmpeg-installer/ffmpeg") as { path: string };
@@ -50,6 +51,8 @@ const clamp01 = (v: number) => Math.max(0, Math.min(1, v));
 export async function POST(req: NextRequest) {
   const session = await getServerSession();
   if (!session) return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+  const aiLimited = await aiRateLimit(session.userId);
+  if (aiLimited) return aiLimited;
 
   if (!process.env.GOOGLE_GENERATIVE_AI_API_KEY) {
     return NextResponse.json(

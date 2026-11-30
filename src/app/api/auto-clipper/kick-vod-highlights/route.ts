@@ -11,6 +11,7 @@ import { tagKeywordMatches } from "@/lib/keyword-verify";
 import { tagReactions } from "@/lib/reaction-verify";
 import { scanVodAudioEnergy, type LoudnessScan } from "@/lib/audio-signal";
 import type { HighlightMoment } from "@/lib/twitch-highlights";
+import { aiRateLimit } from "@/lib/ai-limit";
 
 export const maxDuration = 300;
 
@@ -101,6 +102,8 @@ async function finalizeShortlist(vodRef: string | undefined, moments: HighlightM
 export async function POST(req: NextRequest) {
   const session = await getServerSession();
   if (!session) return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+  const aiLimited = await aiRateLimit(session.userId);
+  if (aiLimited) return aiLimited;
 
   const { channelId, startTime, durationSec, count = 10, keywords, vodRef } = await req.json();
   const chId = Number(channelId);

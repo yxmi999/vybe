@@ -6,6 +6,7 @@ import { google } from "@/lib/ai-keys";
 import { z } from "zod";
 import { GEMINI_MODELS, isTransient, aiFailure } from "@/lib/ai";
 import { storeBuffer } from "@/lib/storage";
+import { aiRateLimit } from "@/lib/ai-limit";
 
 // AI Auto B-roll: read the transcript, pick the strongest visual moments, and
 // fetch matching stock photos (Pexels, free key) for each. Returns timed overlay
@@ -40,6 +41,8 @@ async function searchPexels(query: string, orientation: string, key: string): Pr
 export async function POST(req: NextRequest) {
   const session = await getServerSession();
   if (!session) return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+  const aiLimited = await aiRateLimit(session.userId);
+  if (aiLimited) return aiLimited;
 
   if (!process.env.GOOGLE_GENERATIVE_AI_API_KEY) {
     return NextResponse.json(

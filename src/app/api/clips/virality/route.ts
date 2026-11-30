@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from "next/server";
 import { getServerSession } from "@/lib/auth";
 import { aiFailure } from "@/lib/ai";
 import { scoreClipVirality, viralityAvailable, type ViralityClipMeta } from "@/lib/virality";
+import { aiRateLimit } from "@/lib/ai-limit";
 
 // Virality score: the model SEES the clip (sampled frames + transcript) and rates
 // its short-form viral potential 0-100, with a verdict, the reasons, and concrete
@@ -12,6 +13,8 @@ export const maxDuration = 120;
 export async function POST(req: NextRequest) {
   const session = await getServerSession();
   if (!session) return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+  const aiLimited = await aiRateLimit(session.userId);
+  if (aiLimited) return aiLimited;
 
   if (!viralityAvailable()) {
     return NextResponse.json(
