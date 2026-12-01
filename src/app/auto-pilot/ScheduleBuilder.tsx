@@ -9,7 +9,7 @@ import { useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import {
   Loader2, X, Plus, Check, Sparkles, ShieldAlert, AlertCircle, ChevronDown, Wand2, Copy,
-  Tv, CalendarClock, Palette, Send, Type as TypeIcon, LayoutGrid, Eye, DollarSign, Radio, Trophy, Move,
+  Tv, CalendarClock, Palette, Send, Type as TypeIcon, ArrowRight, Captions, LayoutGrid, Eye, DollarSign, Radio, Trophy, Move,
 } from "lucide-react";
 import { formatDistanceToNow } from "date-fns";
 import Worker from "@/components/icons/Worker";
@@ -24,6 +24,11 @@ import { useStyles, CopyStyleModal, StyleThumb, type StyleOption } from "@/app/c
 import { fontCss, textStyleCss } from "@/app/clips/editor-ui";
 import { SplitStage, SplitControls } from "@/app/clips/SplitScreen";
 import { cn } from "@/lib/utils";
+import AccountTile from "@/components/AccountTile";
+import { BrandIcon } from "@/components/BrandIcon";
+import {
+  OFFSET_CHOICES, MAX_TARGETS, offsetLabel, parseTargets, type PostTarget,
+} from "@/lib/post-targets";
 import {
   DAY_SHORT, DAY_FULL, parseJson, scheduleText,
   type Account, type CampaignOption, type ChannelInfo, type Pilot,
@@ -35,6 +40,7 @@ const chip = (on: boolean) => cn(
   "rounded-lg text-xs font-medium border transition-colors",
   on ? "bg-violet-600/15 border-violet-500/40 text-white" : "border-white/[0.08] text-white/50 hover:text-white/80 hover:border-white/[0.15]",
 );
+const quickBtn = "px-2 py-0.5 rounded-md text-[11px] text-white/45 hover:text-white hover:bg-white/[0.05] transition-colors";
 const TONE_EMOJI: Record<CaptionTone, string> = { hype: "🔥", funny: "😂", dramatic: "😳", chill: "😌" };
 // What an AI caption in each tone reads like (preview only — real ones are per clip).
 const TONE_SAMPLE: Record<CaptionTone, string> = {
@@ -49,24 +55,51 @@ const SUB_STYLES: { k: PilotSubtitles["style"]; label: string; hint: string }[] 
 ];
 
 // ── Small building blocks ───────────────────────────────────────────────────
-function Step({ n, icon: Icon, title, hint, children, done }: {
-  n: number; icon: React.ElementType; title: string; hint?: string; children: React.ReactNode; done?: boolean;
+// One accordion step: open shows its controls + "Continue"; closed folds to a
+// one-line summary so the builder stays short.
+function Step({ n, icon: Icon, title, hint, summary, open, onToggle, onNext, done, children }: {
+  n: number; icon: React.ElementType; title: string; hint?: string; summary?: React.ReactNode;
+  open: boolean; onToggle: () => void; onNext?: () => void; done?: boolean; children: React.ReactNode;
 }) {
   return (
-    <section className="relative rounded-2xl border border-white/[0.07] bg-d0f p-4 sm:p-5">
-      <header className="flex items-center gap-3 mb-4">
+    <section id={`ap-step-${n}`} className={cn(
+      "relative rounded-2xl border bg-d0f transition-colors scroll-mt-6",
+      open ? "border-violet-500/30 shadow-[0_0_0_1px_rgba(139,92,246,0.06)]" : "border-white/[0.07] hover:border-white/[0.13]",
+    )}>
+      <button type="button" onClick={onToggle} aria-expanded={open} aria-controls={`ap-step-${n}-body`}
+        className="w-full flex items-center gap-3 px-4 sm:px-5 py-3.5 text-left">
         <span className={cn(
-          "flex items-center justify-center w-7 h-7 rounded-full text-[12px] font-bold border flex-shrink-0",
-          done ? "bg-emerald-500/15 border-emerald-500/30 text-emerald-300" : "bg-violet-600/15 border-violet-500/30 text-violet-200",
+          "flex items-center justify-center w-7 h-7 rounded-full text-[12px] font-bold border flex-shrink-0 transition-colors",
+          open ? "bg-violet-600 border-violet-500 text-white"
+            : done ? "bg-emerald-500/15 border-emerald-500/30 text-emerald-300"
+              : "bg-white/[0.04] border-white/[0.1] text-white/45",
         )}>
-          {done ? <Check size={13} /> : n}
+          {done && !open ? <Check size={13} /> : n}
         </span>
-        <div className="min-w-0">
-          <h3 className="text-[15px] font-semibold text-white/90 flex items-center gap-2"><Icon size={14} className="text-white/35" /> {title}</h3>
-          {hint && <p className="text-[11px] text-white/35 mt-0.5">{hint}</p>}
+        <div className="min-w-0 flex-1">
+          <h3 className={cn("text-[15px] font-semibold flex items-center gap-2", open ? "text-white/90" : "text-white/75")}>
+            <Icon size={14} className="text-white/35 flex-shrink-0" /> {title}
+          </h3>
+          {open
+            ? hint && <p className="text-[11px] text-white/35 mt-0.5">{hint}</p>
+            : summary && <div className="text-[11px] text-white/45 mt-0.5 truncate">{summary}</div>}
         </div>
-      </header>
-      <div className="space-y-4">{children}</div>
+        {!open && <span className="text-[11px] font-medium text-violet-300/80 flex-shrink-0 hidden sm:inline">Edit</span>}
+        <ChevronDown size={16} className={cn("text-white/30 flex-shrink-0 transition-transform", open && "rotate-180")} />
+      </button>
+      {open && (
+        <div id={`ap-step-${n}-body`} className="px-4 sm:px-5 pb-4 sm:pb-5 space-y-4">
+          {children}
+          {onNext && (
+            <div className="flex justify-end pt-1">
+              <button type="button" onClick={onNext}
+                className="flex items-center gap-1.5 px-4 py-2 rounded-lg bg-white/[0.07] hover:bg-white/[0.11] border border-white/[0.09] text-[13px] font-semibold text-white/85 transition-colors">
+                Continue <ArrowRight size={14} />
+              </button>
+            </div>
+          )}
+        </div>
+      )}
     </section>
   );
 }
@@ -250,8 +283,22 @@ function LivePreview({ thumb, aspect, fill, split, caption, textStyle, subtitles
 }
 
 // ── Builder ─────────────────────────────────────────────────────────────────
-export default function ScheduleBuilder({ ytAccounts, campaigns, maxClipsPerRun, editPilot, onCancel, onSaved }: {
-  ytAccounts: Account[]; campaigns: CampaignOption[]; maxClipsPerRun: number;
+// Shift an "HH:MM" by some minutes, wrapping past midnight (display only).
+function addMinutes(hhmm: string, min: number): string {
+  const [h, m] = hhmm.split(":").map(Number);
+  const total = h * 60 + m + min;
+  const t = ((total % 1440) + 1440) % 1440;
+  const day = Math.floor(total / 1440);
+  return `${String(Math.floor(t / 60)).padStart(2, "0")}:${String(t % 60).padStart(2, "0")}${day > 0 ? ` +${day}d` : ""}`;
+}
+
+const TARGET_NOTE: Record<string, string> = {
+  tiktok: "Goes to your TikTok inbox as a draft. TikTok notifies you to finish posting.",
+  twitter: "Posting video to X needs X's paid API. If X was connected before video support, reconnect it once.",
+};
+
+export default function ScheduleBuilder({ videoAccounts, campaigns, maxClipsPerRun, editPilot, onCancel, onSaved }: {
+  videoAccounts: Account[]; campaigns: CampaignOption[]; maxClipsPerRun: number;
   editPilot?: Pilot; onCancel: () => void; onSaved: () => void;
 }) {
   const isEdit = !!editPilot;
@@ -309,7 +356,11 @@ export default function ScheduleBuilder({ ytAccounts, campaigns, maxClipsPerRun,
   const [outroText, setOutroText] = useState(tpl.outroText ?? "");
 
   // 4 · Publish
-  const [targetAccountId, setTargetAccountId] = useState<number | "">(editPilot?.targetAccountId ?? ytAccounts[0]?.id ?? "");
+  const [targets, setTargets] = useState<PostTarget[]>(() => {
+    if (editPilot) return parseTargets(editPilot.targets, editPilot.targetAccountId);
+    const first = videoAccounts.find((a) => a.platform === "youtube") ?? videoAccounts[0];
+    return first ? [{ accountId: first.id, offsetMin: 0 }] : [];
+  });
   const [autoPost, setAutoPost] = useState(editPilot?.autoPost ?? false);
   const [minConfidence, setMinConfidence] = useState(editPilot ? (editPilot.minConfidence || 60) : 60);
   const [ack, setAck] = useState(isEdit && !!editPilot?.autoPost);
@@ -329,14 +380,46 @@ export default function ScheduleBuilder({ ytAccounts, campaigns, maxClipsPerRun,
   const fillEff = aspect === "original" ? "crop" : fill;
   const defaultCampaign = campaigns.find((c) => c.isDefault);
 
+  // Targets keep the order they were picked in; the first is the "main" one.
+  const liveTargets = targets.filter((t) => videoAccounts.some((a) => a.id === t.accountId));
+  function toggleTarget(id: number) {
+    setTargets((p) => p.some((t) => t.accountId === id)
+      ? p.filter((t) => t.accountId !== id)
+      : p.length >= MAX_TARGETS ? p : [...p, { accountId: id, offsetMin: 0 }]);
+  }
+  function setOffset(id: number, offsetMin: number) {
+    setTargets((p) => p.map((t) => (t.accountId === id ? { ...t, offsetMin } : t)));
+  }
+  function stagger(step: number) {
+    setTargets((p) => p.map((t, i) => ({ ...t, offsetMin: i * step })));
+  }
+
+  // Accordion: a new pilot walks through the steps from the top; editing
+  // starts with everything folded so the whole setup reads at a glance.
+  const STEP_COUNT = 5;
+  const [openStep, setOpenStep] = useState<number | null>(isEdit ? null : 1);
+  const scrolled = useRef(false);
+  useEffect(() => {
+    if (!scrolled.current) { scrolled.current = true; return; }
+    if (openStep == null) return;
+    const t = setTimeout(() => document.getElementById(`ap-step-${openStep}`)?.scrollIntoView({ behavior: "smooth", block: "start" }), 30);
+    return () => clearTimeout(t);
+  }, [openStep]);
+  const stepProps = (n: number) => ({
+    open: openStep === n,
+    onToggle: () => setOpenStep((o) => (o === n ? null : n)),
+    onNext: n < STEP_COUNT ? () => setOpenStep(n + 1) : undefined,
+  });
+  function fail(step: number, msg: string) { setOpenStep(step); setError(msg); }
+
   function setTime(i: number, v: string) { setPostTimes((p) => p.map((t, idx) => (idx === i ? v : t))); }
 
   async function submit() {
     setError("");
-    if (!channel.trim()) return setError("Enter the Twitch channel to watch.");
-    if (!liveMode && cadence !== "daily" && days.length === 0) return setError("Pick at least one day.");
-    if (!targetAccountId) return setError("Pick a YouTube account to post to.");
-    if (autoPost && !ack) return setError("Please confirm the auto-post notice.");
+    if (!channel.trim()) return fail(1, "Enter the Twitch channel to watch.");
+    if (!liveMode && cadence !== "daily" && days.length === 0) return fail(2, "Pick at least one day.");
+    if (liveTargets.length === 0) return fail(5, "Pick at least one account to post clips to.");
+    if (autoPost && !ack) return fail(5, "Please confirm the auto-post notice.");
     setSaving(true);
     const template: PilotTemplate = { cropAspect: aspect, cropFill: fillEff, textStyle };
     if (fillEff === "split") { template.split = split; if (autoFacecam) template.autoFacecam = true; }
@@ -357,7 +440,7 @@ export default function ScheduleBuilder({ ytAccounts, campaigns, maxClipsPerRun,
     if (styleRef) template.styleRef = styleRef;
     if (campaignId) template.campaignId = campaignId;
     const payload = {
-      platform: "twitch", channel: channel.trim(), targetAccountId,
+      platform: "twitch", channel: channel.trim(), targets: liveTargets, targetAccountId: liveTargets[0].accountId,
       cadence, days, postTimes, clipsPerRun, autoPost, minConfidence: autoPost ? minConfidence : 0, template, liveMode,
       source: mode === "top_clips" ? "top_clips" : "vods", clipWindow,
       // Post times are the user's local clock; the server converts from this zone.
@@ -371,6 +454,39 @@ export default function ScheduleBuilder({ ytAccounts, campaigns, maxClipsPerRun,
     if (!res.ok) { setError(data.error || "Could not save this Auto-Pilot."); return; }
     onSaved();
   }
+
+  const dot = <span className="text-white/20 mx-1" aria-hidden>·</span>;
+  const join = (parts: (string | false | null | undefined)[]) =>
+    parts.filter(Boolean).map((p, i) => <span key={i}>{i > 0 && dot}{p}</span>);
+  const summaries = {
+    1: channel.trim()
+      ? join([ch.info?.displayName ?? channel.trim(), `${clipsPerRun} clip${clipsPerRun === 1 ? "" : "s"} per ${mode === "top_clips" ? "run" : "stream"}`])
+      : "Pick a Twitch channel",
+    2: join([
+      mode === "live" ? "Live mode — clips while they stream" : mode === "top_clips" ? `Best clips · last ${clipWindow === 1 ? "24h" : "7 days"}` : "After each stream",
+      !liveMode && scheduleText(cadence, days, postTimes),
+    ]),
+    3: join([
+      activeStyle ? `AI style: ${activeStyle.name}` : "No AI edit",
+      ASPECTS[aspect].label,
+      aspect !== "original" && (fillEff === "split" ? (autoFacecam ? "Split · auto facecam" : "Split screen") : fillEff === "blur" ? "Blurred bg" : "Crop"),
+      colorFilter !== "none" && COLOR_FILTERS[colorFilter].label,
+    ]),
+    4: join([
+      subtitles.enabled ? `${SUB_STYLES.find((o) => o.k === subtitles.style)?.label} subtitles` : "No subtitles",
+      captionMode === "ai" ? `AI caption · ${captionTone}` : captionMode === "custom" ? (caption.trim() ? `“${caption.trim()}”` : "Custom caption") : "No caption",
+      TEXT_FONTS[textStyle.font].label,
+    ]),
+    5: liveTargets.length === 0 ? "Pick where clips go" : (
+      <span className="inline-flex items-center gap-1.5">
+        {liveTargets.map((t) => {
+          const a = videoAccounts.find((x) => x.id === t.accountId);
+          return a ? <BrandIcon key={t.accountId} platform={a.platform} size={11} /> : null;
+        })}
+        <span className="ml-0.5">{liveTargets.length} account{liveTargets.length === 1 ? "" : "s"}{dot}{autoPost ? `Auto-post ≥${minConfidence}%` : "Review first"}</span>
+      </span>
+    ),
+  } as const;
 
   return (
     <div className="rounded-3xl border border-violet-500/15 bg-gradient-to-b from-violet-600/[0.05] to-transparent p-3 sm:p-5">
@@ -392,7 +508,7 @@ export default function ScheduleBuilder({ ytAccounts, campaigns, maxClipsPerRun,
       <div className="grid lg:grid-cols-[minmax(0,1fr)_320px] gap-5 items-start">
         <div className="space-y-4 min-w-0">
           {/* 1 · Source */}
-          <Step n={1} icon={Tv} title="Who to clip" hint="Vybe watches this Twitch channel for new streams." done={ch.state === "ok"}>
+          <Step n={1} {...stepProps(1)} summary={summaries[1]} icon={Tv} title="Who to clip" hint="Vybe watches this Twitch channel for new streams." done={ch.state === "ok"}>
             <div>
               <Label>Twitch channel</Label>
               <div className="relative">
@@ -425,7 +541,7 @@ export default function ScheduleBuilder({ ytAccounts, campaigns, maxClipsPerRun,
           </Step>
 
           {/* 2 · Schedule */}
-          <Step n={2} icon={CalendarClock} title="When to clip"
+          <Step n={2} {...stepProps(2)} summary={summaries[2]} done icon={CalendarClock} title="When to clip"
             hint={liveMode ? "While they're live — new moments are clipped every ~10 minutes." : scheduleText(cadence, days, postTimes)}>
             <div className="grid sm:grid-cols-3 gap-2" role="radiogroup" aria-label="Clipping mode">
               {([
@@ -505,8 +621,8 @@ export default function ScheduleBuilder({ ytAccounts, campaigns, maxClipsPerRun,
             </>)}
           </Step>
 
-          {/* 3 · Look */}
-          <Step n={3} icon={Palette} title="How clips look" hint="Applied to every clip — preview on the right.">
+          {/* 3 · Style & format */}
+          <Step n={3} {...stepProps(3)} summary={summaries[3]} done icon={Palette} title="Style & format" hint="Applied to every clip — preview on the right.">
             {/* AI editing style */}
             <div>
               <Label aside={
@@ -613,6 +729,45 @@ export default function ScheduleBuilder({ ytAccounts, campaigns, maxClipsPerRun,
               </div>
             )}
 
+            {/* Grade & polish */}
+            <div className="rounded-xl border border-white/[0.06] overflow-hidden">
+              <button type="button" onClick={() => setShowGrade((v) => !v)} aria-expanded={showGrade}
+                className="w-full flex items-center justify-between px-3 py-2.5 text-[13px] font-medium text-white/65 hover:text-white hover:bg-white/[0.02]">
+                <span className="flex items-center gap-2"><Wand2 size={13} className="text-violet-400" /> Grade, sound & cards</span>
+                <ChevronDown size={15} className={cn("text-white/30 transition-transform", showGrade && "rotate-180")} />
+              </button>
+              {showGrade && (
+                <div className="px-3 pb-3 pt-1 space-y-4 border-t border-white/[0.05]">
+                  <div className="flex flex-wrap gap-1.5">
+                    {COLOR_FILTER_KEYS.map((k) => (
+                      <button key={k} type="button" onClick={() => setColorFilter(k)} aria-pressed={colorFilter === k}
+                        className={cn(chip(colorFilter === k), "flex items-center gap-1.5 pl-1.5 pr-2.5 py-1.5")}>
+                        <span className="w-4 h-4 rounded bg-gradient-to-br from-violet-400 to-fuchsia-400" style={{ filter: COLOR_FILTERS[k].css || undefined }} />
+                        {COLOR_FILTERS[k].label}
+                      </button>
+                    ))}
+                  </div>
+                  <div className="grid sm:grid-cols-3 gap-3">
+                    <Range label="Brightness" value={brightness} min={-50} max={50} onChange={setBrightness} format={(v) => (v > 0 ? `+${v}` : `${v}`)} />
+                    <Range label="Contrast" value={contrast} min={-50} max={50} onChange={setContrast} format={(v) => (v > 0 ? `+${v}` : `${v}`)} />
+                    <Range label="Saturation" value={saturation} min={-50} max={50} onChange={setSaturation} format={(v) => (v > 0 ? `+${v}` : `${v}`)} />
+                  </div>
+                  <div className="grid sm:grid-cols-3 gap-2">
+                    <Toggle on={loudnorm} onChange={setLoudnorm} label="Even loudness" hint="Recommended" />
+                    <Toggle on={fades} onChange={setFades} label="Fade in/out" />
+                    <Toggle on={vignette} onChange={setVignette} label="Vignette" />
+                  </div>
+                  <div className="grid sm:grid-cols-2 gap-3">
+                    <div><Label>Intro card</Label><input value={introText} onChange={(e) => setIntroText(e.target.value)} maxLength={60} placeholder="CLIP OF THE DAY" className={inputCls} /></div>
+                    <div><Label>Outro card</Label><input value={outroText} onChange={(e) => setOutroText(e.target.value)} maxLength={60} placeholder="Follow for more" className={inputCls} /></div>
+                  </div>
+                </div>
+              )}
+            </div>
+          </Step>
+
+          {/* 4 · Captions & text */}
+          <Step n={4} {...stepProps(4)} summary={summaries[4]} done icon={Captions} title="Captions & text" hint="Subtitles and the text on the video.">
             {/* Auto subtitles */}
             <div className="rounded-xl border border-white/[0.06] p-3 space-y-3">
               <Toggle on={subtitles.enabled} onChange={(v) => setSubtitles((s) => ({ ...s, enabled: v }))}
@@ -730,67 +885,65 @@ export default function ScheduleBuilder({ ytAccounts, campaigns, maxClipsPerRun,
               )}
             </div>
 
-            {/* Grade & polish */}
-            <div className="rounded-xl border border-white/[0.06] overflow-hidden">
-              <button type="button" onClick={() => setShowGrade((v) => !v)} aria-expanded={showGrade}
-                className="w-full flex items-center justify-between px-3 py-2.5 text-[13px] font-medium text-white/65 hover:text-white hover:bg-white/[0.02]">
-                <span className="flex items-center gap-2"><Wand2 size={13} className="text-violet-400" /> Grade, sound & cards</span>
-                <ChevronDown size={15} className={cn("text-white/30 transition-transform", showGrade && "rotate-180")} />
-              </button>
-              {showGrade && (
-                <div className="px-3 pb-3 pt-1 space-y-4 border-t border-white/[0.05]">
-                  <div className="flex flex-wrap gap-1.5">
-                    {COLOR_FILTER_KEYS.map((k) => (
-                      <button key={k} type="button" onClick={() => setColorFilter(k)} aria-pressed={colorFilter === k}
-                        className={cn(chip(colorFilter === k), "flex items-center gap-1.5 pl-1.5 pr-2.5 py-1.5")}>
-                        <span className="w-4 h-4 rounded bg-gradient-to-br from-violet-400 to-fuchsia-400" style={{ filter: COLOR_FILTERS[k].css || undefined }} />
-                        {COLOR_FILTERS[k].label}
-                      </button>
-                    ))}
-                  </div>
-                  <div className="grid sm:grid-cols-3 gap-3">
-                    <Range label="Brightness" value={brightness} min={-50} max={50} onChange={setBrightness} format={(v) => (v > 0 ? `+${v}` : `${v}`)} />
-                    <Range label="Contrast" value={contrast} min={-50} max={50} onChange={setContrast} format={(v) => (v > 0 ? `+${v}` : `${v}`)} />
-                    <Range label="Saturation" value={saturation} min={-50} max={50} onChange={setSaturation} format={(v) => (v > 0 ? `+${v}` : `${v}`)} />
-                  </div>
-                  <div className="grid sm:grid-cols-3 gap-2">
-                    <Toggle on={loudnorm} onChange={setLoudnorm} label="Even loudness" hint="Recommended" />
-                    <Toggle on={fades} onChange={setFades} label="Fade in/out" />
-                    <Toggle on={vignette} onChange={setVignette} label="Vignette" />
-                  </div>
-                  <div className="grid sm:grid-cols-2 gap-3">
-                    <div><Label>Intro card</Label><input value={introText} onChange={(e) => setIntroText(e.target.value)} maxLength={60} placeholder="CLIP OF THE DAY" className={inputCls} /></div>
-                    <div><Label>Outro card</Label><input value={outroText} onChange={(e) => setOutroText(e.target.value)} maxLength={60} placeholder="Follow for more" className={inputCls} /></div>
-                  </div>
+          </Step>
+
+          {/* 5 · Publish */}
+          <Step n={5} {...stepProps(5)} summary={summaries[5]} icon={Send} title="Where clips go" done={liveTargets.length > 0}
+            hint="Post every clip to several platforms — all at once, or spaced out.">
+            <div>
+              <Label aside={videoAccounts.length > 1 && (
+                <div className="flex items-center gap-1">
+                  <button type="button" className={quickBtn}
+                    onClick={() => setTargets(videoAccounts.slice(0, MAX_TARGETS).map((a) => ({ accountId: a.id, offsetMin: liveTargets.find((t) => t.accountId === a.id)?.offsetMin ?? 0 })))}>
+                    Select all
+                  </button>
+                  {liveTargets.length > 1 && (<>
+                    <span className="text-white/15" aria-hidden>·</span>
+                    <button type="button" onClick={() => stagger(0)} className={quickBtn}>All at once</button>
+                    <button type="button" onClick={() => stagger(30)} className={quickBtn}>Stagger 30 min</button>
+                  </>)}
+                </div>
+              )}>Post to</Label>
+              {videoAccounts.length === 0 ? (
+                <Link href="/accounts" className="flex items-center gap-1.5 rounded-lg border border-amber-500/25 bg-amber-500/[0.06] px-3 py-2.5 text-sm text-amber-300 hover:bg-amber-500/10">
+                  Connect YouTube, Instagram, TikTok or X to post clips →
+                </Link>
+              ) : (
+                <div className="grid sm:grid-cols-2 gap-2">
+                  {videoAccounts.map((a) => {
+                    const t = liveTargets.find((x) => x.accountId === a.id);
+                    return (
+                      <AccountTile key={a.id} platform={a.platform} username={a.username} selected={!!t}
+                        onToggle={() => toggleTarget(a.id)} note={TARGET_NOTE[a.platform]}>
+                        {t && liveTargets.length > 1 && (
+                          <label className="flex items-center gap-2 text-[11px] text-white/40">
+                            <span className="flex-shrink-0">Posts</span>
+                            <select value={t.offsetMin} onChange={(e) => setOffset(a.id, Number(e.target.value))}
+                              aria-label={`When to post to @${a.username}`}
+                              className="flex-1 min-w-0 bg-d0c border border-white/[0.08] rounded-md px-2 py-1 text-[12px] text-white/80 outline-none focus:border-violet-500/50">
+                              {OFFSET_CHOICES.map((m) => <option key={m} value={m}>{m === 0 ? "At release time" : `${offsetLabel(m)} after release`}</option>)}
+                            </select>
+                          </label>
+                        )}
+                      </AccountTile>
+                    );
+                  })}
                 </div>
               )}
             </div>
-          </Step>
 
-          {/* 4 · Publish */}
-          <Step n={4} icon={Send} title="Where clips go">
-            <div className="grid sm:grid-cols-2 gap-3">
-              <div>
-                <Label>YouTube channel</Label>
-                {ytAccounts.length === 0 ? (
-                  <Link href="/accounts" className="flex items-center gap-1.5 rounded-lg border border-amber-500/25 bg-amber-500/[0.06] px-3 py-2 text-sm text-amber-300 hover:bg-amber-500/10">
-                    Connect a YouTube account →
-                  </Link>
-                ) : (
-                  <select value={targetAccountId} onChange={(e) => setTargetAccountId(Number(e.target.value))} className={inputCls} aria-label="YouTube channel">
-                    {ytAccounts.map((a) => <option key={a.id} value={a.id}>{a.username}</option>)}
-                  </select>
-                )}
-              </div>
-              <div>
-                <Label aside={<Link href="/analytics" className="text-[11px] text-white/35 hover:text-white/70">Manage</Link>}>
-                  <span className="flex items-center gap-1"><DollarSign size={11} /> Campaign</span>
-                </Label>
-                <select value={campaignId} onChange={(e) => setCampaignId(e.target.value ? Number(e.target.value) : "")} className={inputCls} aria-label="Campaign">
-                  <option value="">{defaultCampaign ? `Default · ${defaultCampaign.name}` : campaigns.length ? "No campaign" : "No campaigns yet"}</option>
-                  {campaigns.map((c) => <option key={c.id} value={c.id}>{c.name} · {c.currency} {c.cpm} CPM</option>)}
-                </select>
-              </div>
+            {liveTargets.length > 1 && (
+              <ReleasePlan targets={liveTargets} accounts={videoAccounts} at={liveMode ? null : (postTimes[0] ?? "18:00")} />
+            )}
+
+            <div>
+              <Label aside={<Link href="/analytics" className="text-[11px] text-white/35 hover:text-white/70">Manage</Link>}>
+                <span className="flex items-center gap-1"><DollarSign size={11} /> Campaign</span>
+              </Label>
+              <select value={campaignId} onChange={(e) => setCampaignId(e.target.value ? Number(e.target.value) : "")} className={inputCls} aria-label="Campaign">
+                <option value="">{defaultCampaign ? `Default · ${defaultCampaign.name}` : campaigns.length ? "No campaign" : "No campaigns yet"}</option>
+                {campaigns.map((c) => <option key={c.id} value={c.id}>{c.name} · {c.currency} {c.cpm} CPM</option>)}
+              </select>
             </div>
 
             <Toggle on={aiPostCaption} onChange={setAiPostCaption} label="AI post caption"
@@ -819,7 +972,7 @@ export default function ScheduleBuilder({ ytAccounts, campaigns, maxClipsPerRun,
                   <input type="checkbox" checked={ack} onChange={(e) => setAck(e.target.checked)} className="mt-0.5 accent-violet-500" />
                   <span className="text-[12px] text-amber-200/80 flex items-start gap-1.5">
                     <ShieldAlert size={14} className="text-amber-400 mt-px shrink-0" />
-                    I understand clips will post to my channel automatically, and I&apos;m responsible for what goes out.
+                    I understand clips will post to {liveTargets.length > 1 ? `these ${liveTargets.length} accounts` : "my channel"} automatically, and I&apos;m responsible for what goes out.
                   </span>
                 </label>
               </div>
@@ -840,6 +993,7 @@ export default function ScheduleBuilder({ ytAccounts, campaigns, maxClipsPerRun,
                 ...(mode === "top_clips" ? [`Best clips · ${clipWindow === 1 ? "24h" : "7 days"}`] : []),
                 `${clipsPerRun} clip${clipsPerRun === 1 ? "" : "s"} / ${mode === "top_clips" ? "run" : "stream"}`,
                 autoPost ? `Auto-post ≥${minConfidence}%` : "Review first",
+                ...(liveTargets.length > 1 ? [`${liveTargets.length} platforms`] : []),
                 ...(subtitles.enabled ? [`${SUB_STYLES.find((s) => s.k === subtitles.style)?.label} subtitles`] : []),
                 ...(fillEff === "split" ? ["Split screen"] : []),
                 ...(captionMode === "ai" ? [`AI caption · ${captionTone}`] : []),
@@ -855,7 +1009,7 @@ export default function ScheduleBuilder({ ytAccounts, campaigns, maxClipsPerRun,
               <AlertCircle size={13} className="mt-px flex-shrink-0" /> {error}
             </p>
           )}
-          <button type="button" onClick={submit} disabled={saving || ytAccounts.length === 0}
+          <button type="button" onClick={submit} disabled={saving || videoAccounts.length === 0}
             className="w-full flex items-center justify-center gap-2 bg-violet-600 hover:bg-violet-500 disabled:opacity-40 disabled:cursor-not-allowed text-white font-semibold py-3 rounded-xl text-sm transition-colors shadow-[0_0_24px_rgba(51,92,186,0.3)]">
             {saving ? <Loader2 size={15} className="animate-spin" /> : isEdit ? <Check size={15} /> : <Worker size={16} />}
             {saving ? "Saving…" : isEdit ? "Save changes" : "Launch Auto-Pilot"}
@@ -905,6 +1059,33 @@ function FramePicker({ frames, idx, onPick }: { frames: string[]; idx: number; o
           </button>
         ))}
       </div>
+    </div>
+  );
+}
+
+// The order a clip goes out in, e.g. "18:00 YouTube → 18:30 Instagram".
+function ReleasePlan({ targets, accounts, at }: { targets: PostTarget[]; accounts: Account[]; at: string | null }) {
+  const sorted = [...targets].sort((a, b) => a.offsetMin - b.offsetMin);
+  return (
+    <div className="rounded-xl border border-white/[0.06] bg-black/20 p-3">
+      <p className="text-[11px] text-white/40 mb-2">
+        {at ? <>A clip released at <span className="text-white/70 font-medium tabular-nums">{at}</span> goes out:</> : "Each clip goes out:"}
+      </p>
+      <ol className="flex flex-wrap items-center gap-1.5">
+        {sorted.map((t, i) => {
+          const a = accounts.find((x) => x.id === t.accountId);
+          if (!a) return null;
+          return (
+            <li key={t.accountId} className="flex items-center gap-1.5">
+              {i > 0 && <span className="text-white/15 text-[11px]" aria-hidden>→</span>}
+              <span className="inline-flex items-center gap-1.5 rounded-full border border-white/[0.08] bg-white/[0.03] pl-1.5 pr-2.5 py-1">
+                <BrandIcon platform={a.platform} size={11} />
+                <span className="text-[11px] text-white/70 tabular-nums">{at ? addMinutes(at, t.offsetMin) : offsetLabel(t.offsetMin)}</span>
+              </span>
+            </li>
+          );
+        })}
+      </ol>
     </div>
   );
 }

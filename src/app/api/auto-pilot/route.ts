@@ -1,21 +1,16 @@
 import { NextRequest, NextResponse } from "next/server";
 import { getServerSession } from "@/lib/auth";
 import { db } from "@/lib/db";
-import { autoPilots, accounts } from "@/lib/schema";
-import { eq, and, desc } from "drizzle-orm";
+import { autoPilots } from "@/lib/schema";
+import { eq, desc } from "drizzle-orm";
 import {
   getUserPlan, limitsFor, checkAutoPilotCreate, cappedClipsPerRun,
   autoClipsUsedThisMonth, autoPilotUpgradeMessage, autoPilotLimitMessage,
 } from "@/lib/plan";
-import { initialNextRun, cleanPilotTemplate, pilotStats } from "@/lib/auto-pilot";
+import { initialNextRun, cleanPilotTemplate, pilotStats, resolvePilotTargets } from "@/lib/auto-pilot";
 import { safeTimeZone } from "@/lib/timezone";
 
 const CADENCES = ["daily", "weekly", "specific_days"];
-// The scheduler can only publish a video to YouTube today (Shorts). Other
-// platforms either need an image (IG) or don't take video (X/TikTok), so a
-// schedule must target a YouTube account to be postable.
-const POSTABLE_PLATFORMS = ["youtube"];
-
 function validTimes(times: unknown): string[] | null {
   if (!Array.isArray(times) || times.length === 0) return null;
   const out: string[] = [];
@@ -62,7 +57,7 @@ export async function POST(req: NextRequest) {
 
   const body = await req.json().catch(() => ({}));
   const {
-    platform = "twitch", channel, targetAccountId,
+    platform = "twitch", channel, targetAccountId, targets,
     cadence, days, postTimes, clipsPerRun, minConfidence = 0,
     autoPost = false, template, liveMode = false, timezone, source, clipWindow,
   } = body;
@@ -81,16 +76,9 @@ export async function POST(req: NextRequest) {
     if (dayList.length === 0) return NextResponse.json({ error: "Pick at least one day of the week." }, { status: 400 });
   }
 
-  // Target account must belong to the user and be able to receive a video.
-  const acct = (await db.select().from(accounts)
-    .where(and(eq(accounts.id, Number(targetAccountId)), eq(accounts.userId, session.userId))).limit(1))[0];
-  if (!acct) return NextResponse.json({ error: "Pick a connected account to post to." }, { status: 400 });
-  if (!POSTABLE_PLATFORMS.includes(acct.platform)) {
-    return NextResponse.json(
-      { error: `Clips can only be auto-posted to YouTube right now. Connect a YouTube account, or use review mode and post the clip manually.` },
-      { status: 400 },
-    );
-  }
+  // Every target must belong to the user and be able to receive a video.
+  const resolved = await resolvePilotTargets(session.userId, targets, targetAccountId);
+  if ("error" in resolved) return NextResponse.json({ error: resolved.error }, { status: 400 });
 
   const plan = await getUserPlan(session.userId);
   const cappedRun = cappedClipsPerRun(plan, Number(clipsPerRun) || 1);
@@ -101,7 +89,8 @@ export async function POST(req: NextRequest) {
     enabled: true,
     platform: "twitch",
     channel: String(channel).trim(),
-    targetAccountId: acct.id,
+    targetAccountId: resolved.targets[0].accountId,
+    targets: JSON.stringify(resolved.targets),
     cadence,
     days: cadence === "daily" ? null : JSON.stringify(dayList),
     postTimes: JSON.stringify(times),

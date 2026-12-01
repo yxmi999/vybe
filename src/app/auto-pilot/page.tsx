@@ -9,6 +9,8 @@ import { formatDistanceToNow } from "date-fns";
 import Worker from "@/components/icons/Worker";
 import { parsePilotTemplate } from "@/lib/auto-pilot-template";
 import { cn } from "@/lib/utils";
+import { BrandIcon } from "@/components/BrandIcon";
+import { PLATFORM_LABEL, VIDEO_PLATFORMS, offsetLabel, parseTargets } from "@/lib/post-targets";
 import ScheduleBuilder from "./ScheduleBuilder";
 import {
   parseJson, scheduleText,
@@ -19,6 +21,7 @@ type QueueItem = {
   id: number; content: string; url: string | null; platform: string;
   account: { username: string; platform: string }; confidence: number | null; videoTitle: string; createdAt: string;
   viralityScore: number | null; viralityVerdict: string | null; clipRequested?: boolean;
+  targets?: { postId: number; platform: string; username: string; offsetMin: number }[];
 };
 type OutcomeSummary = {
   n: number;
@@ -75,7 +78,8 @@ export default function AutoPilotPage() {
 
   useEffect(() => { load(); }, []);
 
-  const ytAccounts = accounts.filter((a) => a.platform === "youtube");
+  // Accounts a clip can be auto-posted to (video platforms, still connected).
+  const videoAccounts = accounts.filter((a) => a.isActive !== false && (VIDEO_PLATFORMS as readonly string[]).includes(a.platform));
   const atCap = !!limits && pilots.length >= limits.maxAutoPilots;
 
   async function act(key: string, fn: () => Promise<unknown>) {
@@ -150,7 +154,7 @@ export default function AutoPilotPage() {
               <div className="min-w-0">
                 <p className="cue text-violet-300/80">Auto-Pilot</p>
                 <h1 className="font-display text-2xl sm:text-3xl font-extrabold tracking-tight">Hands-off clipping</h1>
-                <p className="text-sm text-white/45 mt-0.5">Watch a creator, auto-clip every stream, post on your schedule.</p>
+                <p className="text-sm text-white/45 mt-0.5">Watch a creator, auto-clip every stream, post everywhere on your schedule.</p>
               </div>
             </div>
             {limits && (
@@ -196,7 +200,7 @@ export default function AutoPilotPage() {
         {tab === "schedules" && (
           <div className="space-y-4">
             {building === "new" && (
-              <ScheduleBuilder ytAccounts={ytAccounts} campaigns={campaigns} maxClipsPerRun={limits?.maxClipsPerRun ?? 3}
+              <ScheduleBuilder videoAccounts={videoAccounts} campaigns={campaigns} maxClipsPerRun={limits?.maxClipsPerRun ?? 3}
                 onCancel={() => setBuilding(null)} onSaved={async () => { setBuilding(null); await load(); }} />
             )}
 
@@ -212,11 +216,11 @@ export default function AutoPilotPage() {
             <div className="grid gap-4 xl:grid-cols-2">
               {pilots.map((p) => building === p.id ? (
                 <div key={p.id} className="xl:col-span-2">
-                  <ScheduleBuilder editPilot={p} ytAccounts={ytAccounts} campaigns={campaigns} maxClipsPerRun={limits?.maxClipsPerRun ?? 3}
+                  <ScheduleBuilder editPilot={p} videoAccounts={videoAccounts} campaigns={campaigns} maxClipsPerRun={limits?.maxClipsPerRun ?? 3}
                     onCancel={() => setBuilding(null)} onSaved={async () => { setBuilding(null); await load(); }} />
                 </div>
               ) : (
-                <PilotCard key={p.id} pilot={p} busy={busy} campaigns={campaigns}
+                <PilotCard key={p.id} pilot={p} busy={busy} campaigns={campaigns} accounts={accounts}
                   onRun={() => runNow(p.id)} onToggle={() => toggle(p)} onDelete={() => remove(p.id)}
                   onEdit={() => setBuilding(p.id)} onReview={() => setTab("review")} />
               ))}
@@ -268,7 +272,7 @@ function EmptyState({ onStart }: { onStart: () => void }) {
   const steps = [
     { icon: Tv, title: "Pick a creator", desc: "Any Twitch channel. Vybe checks for new streams on your schedule." },
     { icon: Wand2, title: "Choose the look", desc: "Copy a style, split facecam + gameplay, animated subtitles." },
-    { icon: Send, title: "Clips land for you", desc: "Review them in one tap — or let strong ones auto-post." },
+    { icon: Send, title: "Clips land for you", desc: "Review in one tap, or auto-post to YouTube, Instagram, TikTok & X." },
   ];
   return (
     <div className="relative overflow-hidden rounded-3xl border border-white/[0.07] bg-d0e p-6 sm:p-10 text-center">
@@ -299,8 +303,8 @@ function EmptyState({ onStart }: { onStart: () => void }) {
 }
 
 // ── Pilot card ───────────────────────────────────────────────────────────────
-function PilotCard({ pilot, busy, campaigns, onRun, onToggle, onDelete, onEdit, onReview }: {
-  pilot: Pilot; busy: string | null; campaigns: CampaignOption[];
+function PilotCard({ pilot, busy, campaigns, accounts, onRun, onToggle, onDelete, onEdit, onReview }: {
+  pilot: Pilot; busy: string | null; campaigns: CampaignOption[]; accounts: Account[];
   onRun: () => void; onToggle: () => void; onDelete: () => void; onEdit: () => void; onReview: () => void;
 }) {
   const ch = useChannelBadge(pilot.channel);
@@ -310,6 +314,9 @@ function PilotCard({ pilot, busy, campaigns, onRun, onToggle, onDelete, onEdit, 
   const stats = pilot.stats ?? { review: 0, scheduled: 0, posted: 0, failed: 0 };
   const campaign = tpl.campaignId ? campaigns.find((c) => c.id === tpl.campaignId) : campaigns.find((c) => c.isDefault);
   const running = busy === `run-${pilot.id}`;
+  const targets = parseTargets(pilot.targets, pilot.targetAccountId)
+    .map((t) => ({ ...t, account: accounts.find((a) => a.id === t.accountId) }))
+    .filter((t) => t.account);
 
   const isLive = !!pilot.liveMode && pilot.liveState === "live";
   const features: { icon: React.ElementType; label: string }[] = [
@@ -379,6 +386,23 @@ function PilotCard({ pilot, busy, campaigns, onRun, onToggle, onDelete, onEdit, 
           </span>
         )}
       </div>
+
+      {/* Where clips go */}
+      {targets.length > 0 && (
+        <div className="flex items-center gap-2 min-w-0">
+          <span className="text-[10px] uppercase tracking-wider font-semibold text-white/30 flex-shrink-0">Posts to</span>
+          <div className="flex flex-wrap gap-1.5 min-w-0">
+            {targets.map((t) => (
+              <span key={t.accountId} title={`${PLATFORM_LABEL[t.account!.platform] ?? t.account!.platform} · @${t.account!.username} · ${offsetLabel(t.offsetMin)}`}
+                className="inline-flex items-center gap-1.5 rounded-full bg-white/[0.04] border border-white/[0.07] pl-1.5 pr-2 py-0.5 text-[10px] text-white/60 max-w-[160px]">
+                <BrandIcon platform={t.account!.platform} size={11} />
+                <span className="truncate">@{t.account!.username}</span>
+                {t.offsetMin > 0 && <span className="text-white/30 tabular-nums">{offsetLabel(t.offsetMin)}</span>}
+              </span>
+            ))}
+          </div>
+        </div>
+      )}
 
       {/* Stats */}
       <div className="grid grid-cols-3 gap-2">
@@ -524,7 +548,16 @@ function ReviewCard({ item, busy, onApprove, onReject }: {
           </div>
         )}
         {item.viralityVerdict && <p className="text-[11px] text-white/35 line-clamp-2">{item.viralityVerdict}</p>}
-        <p className="text-[11px] text-white/30">→ {item.account.username} · {formatDistanceToNow(new Date(item.createdAt), { addSuffix: true })}</p>
+        <div className="flex flex-wrap items-center gap-1.5">
+          {(item.targets?.length ? item.targets : [{ postId: item.id, platform: item.account.platform, username: item.account.username, offsetMin: 0 }]).map((t) => (
+            <span key={t.postId} title={`@${t.username}${t.offsetMin ? ` · ${offsetLabel(t.offsetMin)}` : ""}`}
+              className="inline-flex items-center gap-1 rounded-full bg-white/[0.04] border border-white/[0.07] pl-1.5 pr-2 py-0.5 text-[10px] text-white/55">
+              <BrandIcon platform={t.platform} size={10} />
+              {t.offsetMin > 0 ? <span className="tabular-nums">{offsetLabel(t.offsetMin)}</span> : <span className="truncate max-w-[90px]">@{t.username}</span>}
+            </span>
+          ))}
+          <span className="text-[10px] text-white/25 ml-auto">{formatDistanceToNow(new Date(item.createdAt), { addSuffix: true })}</span>
+        </div>
         <div className="mt-auto space-y-2">
           <label className="block">
             <span className="sr-only">Post at</span>
@@ -534,7 +567,8 @@ function ReviewCard({ item, busy, onApprove, onReject }: {
           <div className="flex items-center gap-2">
             <button onClick={() => onApprove(new Date(when).toISOString())} disabled={busy}
               className="flex-1 flex items-center justify-center gap-1.5 bg-violet-600 hover:bg-violet-500 disabled:opacity-40 text-white font-semibold py-2 rounded-lg text-[13px] transition-colors">
-              {busy ? <Loader2 size={13} className="animate-spin" /> : <Check size={14} />} Approve
+              {busy ? <Loader2 size={13} className="animate-spin" /> : <Check size={14} />}
+              {(item.targets?.length ?? 1) > 1 ? `Approve · ${item.targets!.length} platforms` : "Approve"}
             </button>
             <Link href={`/clips?gen=${encodeURIComponent(item.url ?? "")}&t=${encodeURIComponent(item.videoTitle)}`}
               className="px-3 py-2 rounded-lg border border-white/[0.08] text-white/60 hover:text-white text-[13px] transition-colors">Edit</Link>

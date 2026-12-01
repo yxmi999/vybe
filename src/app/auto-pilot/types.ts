@@ -5,11 +5,11 @@ export type Pilot = {
   id: number; enabled: boolean; platform: string; channel: string; targetAccountId: number | null;
   cadence: string; days: string | null; postTimes: string | null; clipsPerRun: number;
   minConfidence: number; autoPost: boolean; lastRunAt: string | null; nextRunAt: string | null; lastError: string | null;
-  template: string | null; stats?: PilotStats;
+  template: string | null; stats?: PilotStats; targets?: string | null;
   source?: string | null; clipWindow?: number | null;
   liveMode?: boolean | null; liveState?: string | null; liveClips?: number | null; liveVodId?: string | null;
 };
-export type Account = { id: number; platform: string; username: string };
+export type Account = { id: number; platform: string; username: string; isActive?: boolean | null };
 export type CampaignOption = { id: number; name: string; cpm: number; currency: string; isDefault: boolean | null };
 export type ChannelInfo = {
   login: string; displayName: string; avatar: string;

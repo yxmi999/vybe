@@ -14,7 +14,9 @@ import { pickCaptionEmojis } from "./caption-emojis";
 import type { Subtitle } from "./timeline";
 import { detectFacecamInVideo, facecamAvailable } from "./facecam";
 import { outputDims, fitSplitToFacecam, panelForGameplay, splitCropRect, splitSlots } from "./clip-filters";
-import { eq, and, lte, or, isNull, asc } from "drizzle-orm";
+import { eq, and, lte, or, isNull, asc, inArray } from "drizzle-orm";
+import { randomUUID } from "crypto";
+import { parseTargets, fitCaption, VIDEO_PLATFORMS, MAX_TARGETS, clampOffset, type PostTarget } from "./post-targets";
 import { getArchiveVods, getLiveStatus, getTopClips, parseTwitchLogin } from "./twitch-gql";
 import { scanTwitchVodHighlights } from "./twitch-highlights";
 import { lift } from "./chat-highlights";
@@ -137,7 +139,8 @@ type PilotContext = {
   pilot: AutoPilot;
   tmpl: PilotTemplate;
   style: Awaited<ReturnType<typeof resolveStyle>>;
-  account: Account | undefined;
+  /** Accounts each clip goes to, in order, with their delay after the release slot. */
+  targets: { account: Account; offsetMin: number }[];
   channelName: string;
 };
 
@@ -164,10 +167,15 @@ export async function loadContext(pilot: AutoPilot, channelName: string): Promis
   // style (hook trim, punch-ins, captions). A deleted style falls back to the
   // template's static look rather than failing the run.
   const style = tmpl.styleRef ? await resolveStyle(pilot.userId!, tmpl.styleRef) : null;
-  const account = pilot.targetAccountId
-    ? (await db.select().from(accounts).where(eq(accounts.id, pilot.targetAccountId)).limit(1))[0]
-    : undefined;
-  return { pilot, tmpl, style, account, channelName };
+  const wanted = parseTargets(pilot.targets, pilot.targetAccountId);
+  const rows = wanted.length
+    ? await db.select().from(accounts).where(and(eq(accounts.userId, pilot.userId!), inArray(accounts.id, wanted.map((t) => t.accountId))))
+    : [];
+  // Disconnected accounts simply drop out; the rest still get the clip.
+  const targets = wanted
+    .map((t) => ({ account: rows.find((a) => a.id === t.accountId), offsetMin: t.offsetMin }))
+    .filter((t): t is { account: Account; offsetMin: number } => !!t.account);
+  return { pilot, tmpl, style, targets, channelName };
 }
 
 /**
@@ -176,7 +184,7 @@ export async function loadContext(pilot: AutoPilot, channelName: string): Promis
  * caller decides whether one bad moment sinks the run.
  */
 export async function produceClip(ctx: PilotContext, job: ClipJob): Promise<{ postId: number; url: string; ai: ViralityResult | null; autoPost: boolean }> {
-  const { pilot, tmpl, style, account, channelName } = ctx;
+  const { pilot, tmpl, style, targets, channelName } = ctx;
   const m = job.moment;
   const start = Math.max(0, m.t - SECTION_PAD_BEFORE);
   const section = await extractTwitchVodSection(job.vodId, start, SECTION_LENGTH, { peakOffset: m.t - start });
@@ -375,43 +383,60 @@ export async function produceClip(ctx: PilotContext, job: ClipJob): Promise<{ po
   // Post title: the AI's title for THIS moment; the stream title (the same
   // for every clip of a broadcast, and full of 🔴 spam) is only a fallback.
   const postTitle = (ai?.plan?.title || title).slice(0, 100);
-  const [row] = await db.insert(posts).values({
-    accountId: pilot.targetAccountId ?? null,
-    platform: account?.platform ?? "youtube",
-    // Description: the title plus a credit line back to the streamer —
-    // clip channels that credit the source get far fewer claims/strikes.
-    // "AI post caption": the AI's description + hashtags replace the title line.
-    content: (look.caption as string) || `${(aiPostCaption && ai?.plan?.postCaption) || postTitle}\n\n🎥 ${channelName} on Twitch — twitch.tv/${parseTwitchLogin(pilot.channel)}`,
-    mediaUrls: JSON.stringify([url]),
-    metadata: JSON.stringify({
-      source: "autopilot",
-      autoPilotId: pilot.id,
-      confidence: job.confidence,
-      lift: Number.isFinite(job.momentLift) ? Math.round(job.momentLift * 10) / 10 : null,
-      clipRequested: !!m.clipRequested,
-      viralityScore: ai?.score ?? null,
-      viralityVerdict: ai?.verdict ?? null,
-      hookStrength: ai?.hookStrength ?? null,
-      hookTrimSec: hookTrimSec > 0 ? hookTrimSec : null,
-      tailTrimSec: tailTrimSec > 0 ? tailTrimSec : null,
-      hookCaption: hookFields.caption ?? null,
-      postCaption: (aiPostCaption && ai?.plan?.postCaption) || null,
-      facecam,
-      clipLength: Math.round((finalEnd - finalStart) * 10) / 10,
-      ...(style ? { style: style.name, editNotes } : {}),
-      ...(job.live ? { live: true } : {}),
-      ...job.extraMeta,
-      vodId: job.vodId,
-      moment: m.t,
-      isShort: true,
-      videoTitle: postTitle,
-      tags: [channelName, "twitch", "streamer clips"],
-      streamTitle: job.vodTitle,
-    }),
-    scheduledAt: autoPost ? job.releaseAt : new Date().toISOString(),
-    status: autoPost ? "scheduled" : "draft",
-    campaignId: tmpl.campaignId ?? null,
-  }).returning({ id: posts.id });
+  const credit = `🎥 ${channelName} on Twitch — twitch.tv/${parseTwitchLogin(pilot.channel)}`;
+  // Description: the title plus a credit line back to the streamer —
+  // clip channels that credit the source get far fewer claims/strikes.
+  // "AI post caption": the AI's description + hashtags replace the title line.
+  const fullContent = (look.caption as string) || `${(aiPostCaption && ai?.plan?.postCaption) || postTitle}\n\n${credit}`;
+  const baseMeta = {
+    source: "autopilot",
+    autoPilotId: pilot.id,
+    confidence: job.confidence,
+    lift: Number.isFinite(job.momentLift) ? Math.round(job.momentLift * 10) / 10 : null,
+    clipRequested: !!m.clipRequested,
+    viralityScore: ai?.score ?? null,
+    viralityVerdict: ai?.verdict ?? null,
+    hookStrength: ai?.hookStrength ?? null,
+    hookTrimSec: hookTrimSec > 0 ? hookTrimSec : null,
+    tailTrimSec: tailTrimSec > 0 ? tailTrimSec : null,
+    hookCaption: hookFields.caption ?? null,
+    postCaption: (aiPostCaption && ai?.plan?.postCaption) || null,
+    facecam,
+    clipLength: Math.round((finalEnd - finalStart) * 10) / 10,
+    ...(style ? { style: style.name, editNotes } : {}),
+    ...(job.live ? { live: true } : {}),
+    ...job.extraMeta,
+    vodId: job.vodId,
+    moment: m.t,
+    isShort: true,
+    videoTitle: postTitle,
+    tags: [channelName, "twitch", "streamer clips"],
+    streamTitle: job.vodTitle,
+  };
+  const release = new Date(autoPost ? job.releaseAt : Date.now()).getTime();
+  // One row per target account. They share a group id so review/approve and
+  // the dashboard treat them as one clip going out everywhere.
+  const fanout = targets.length ? targets : [{ account: undefined, offsetMin: 0 }];
+  const groupId = fanout.length > 1 ? randomUUID() : null;
+  const inserted = await db.insert(posts).values(fanout.map(({ account, offsetMin }) => {
+    const platform = account?.platform ?? "youtube";
+    // X has a tight limit: keep the title + credit rather than a cut-off AI paragraph.
+    const content = platform === "twitter"
+      ? fitCaption(`${postTitle}\n\n🎥 twitch.tv/${parseTwitchLogin(pilot.channel)}`, platform)
+      : fitCaption(fullContent, platform);
+    return {
+      accountId: account?.id ?? null,
+      platform,
+      content,
+      mediaUrls: JSON.stringify([url]),
+      metadata: JSON.stringify({ ...baseMeta, offsetMin, ...(platform === "instagram" ? { type: "reel" } : {}) }),
+      scheduledAt: new Date(release + (autoPost ? offsetMin * 60_000 : 0)).toISOString(),
+      status: autoPost ? "scheduled" : "draft",
+      campaignId: tmpl.campaignId ?? null,
+      groupId,
+    };
+  })).returning({ id: posts.id });
+  const row = inserted[0];
   return { postId: row.id, url, ai, autoPost };
 }
 
@@ -926,13 +951,34 @@ export async function cleanPilotTemplate(userId: number, raw: unknown): Promise<
   return Object.keys(t).length ? JSON.stringify(t) : null;
 }
 
+/**
+ * Validate the accounts a pilot posts to: owned by the user, a platform the
+ * scheduler can post video to, no duplicates. `legacyId` covers clients that
+ * still send a single targetAccountId.
+ */
+export async function resolvePilotTargets(userId: number, raw: unknown, legacyId?: unknown): Promise<{ targets: PostTarget[] } | { error: string }> {
+  const list = parseTargets(Array.isArray(raw) ? JSON.stringify(raw) : null, Number(legacyId) || null);
+  if (list.length === 0) return { error: "Pick at least one account to post clips to." };
+  if (Array.isArray(raw) && raw.length > MAX_TARGETS) return { error: `Up to ${MAX_TARGETS} accounts per pilot.` };
+  const owned = await db.select().from(accounts)
+    .where(and(eq(accounts.userId, userId), inArray(accounts.id, list.map((t) => t.accountId))));
+  for (const t of list) {
+    const acct = owned.find((a) => a.id === t.accountId);
+    if (!acct) return { error: "One of the accounts isn't connected anymore. Reload and pick again." };
+    if (!(VIDEO_PLATFORMS as readonly string[]).includes(acct.platform)) {
+      return { error: `Clips can't be posted to ${acct.platform}.` };
+    }
+  }
+  return { targets: list.map((t) => ({ accountId: t.accountId, offsetMin: clampOffset(t.offsetMin) })) };
+}
+
 // Per-schedule production stats for the dashboard cards: clips waiting for
 // review, scheduled to post, and already posted.
 export async function pilotStats(userId: number): Promise<Record<number, { review: number; scheduled: number; posted: number; failed: number }>> {
   const out: Record<number, { review: number; scheduled: number; posted: number; failed: number }> = {};
   try {
     const res = await client.execute({
-      sql: `SELECT json_extract(p.metadata, '$.autoPilotId') AS pid, p.status AS status, COUNT(*) AS n
+      sql: `SELECT json_extract(p.metadata, '$.autoPilotId') AS pid, p.status AS status, COUNT(DISTINCT COALESCE(p.group_id, p.id)) AS n
               FROM posts p JOIN accounts a ON a.id = p.account_id
              WHERE a.user_id = ? AND json_extract(p.metadata, '$.source') = 'autopilot'
              GROUP BY pid, status`,

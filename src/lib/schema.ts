@@ -150,6 +150,9 @@ export const posts = sqliteTable("posts", {
   // Paid campaign this video earns from. null = the user's default campaign
   // (resolved at read time, so changing the default re-prices those videos).
   campaignId: integer("campaign_id").references(() => campaigns.id, { onDelete: "set null" }),
+  // Mass posting: the same video sent to several accounts shares one group id
+  // (compose "post everywhere", or one Auto-Pilot clip fanned out to targets).
+  groupId: text("group_id"),
 });
 
 // Paid clipping/creator campaigns: revenue = views / 1000 × CPM, optionally
@@ -253,6 +256,10 @@ export const autoPilots = sqliteTable("auto_pilots", {
   platform: text("platform").notNull(),            // 'twitch' (more later)
   channel: text("channel").notNull(),              // creator login / url
   targetAccountId: integer("target_account_id").references(() => accounts.id, { onDelete: "cascade" }),
+  // Every account a clip goes to: JSON [{ accountId, offsetMin }]. offsetMin
+  // delays that platform after the release slot (0 = same time). Null on
+  // older pilots = just targetAccountId at +0.
+  targets: text("targets"),
   cadence: text("cadence").notNull(),              // 'daily' | 'weekly' | 'specific_days'
   days: text("days"),                              // JSON [0-6] for weekly/specific_days
   postTimes: text("post_times"),                   // JSON ["18:00","21:00"] local release slots

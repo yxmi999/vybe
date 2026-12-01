@@ -1,10 +1,10 @@
 import { NextRequest, NextResponse } from "next/server";
 import { getServerSession } from "@/lib/auth";
 import { db } from "@/lib/db";
-import { autoPilots, accounts } from "@/lib/schema";
+import { autoPilots } from "@/lib/schema";
 import { eq, and } from "drizzle-orm";
 import { getUserPlan, cappedClipsPerRun } from "@/lib/plan";
-import { cleanPilotTemplate } from "@/lib/auto-pilot";
+import { cleanPilotTemplate, resolvePilotTargets } from "@/lib/auto-pilot";
 import { safeTimeZone } from "@/lib/timezone";
 
 const CADENCES = ["daily", "weekly", "specific_days"];
@@ -67,11 +67,11 @@ export async function PATCH(req: NextRequest, { params }: { params: Promise<{ id
   } else if (Array.isArray(body.days)) {
     patch.days = JSON.stringify(body.days.filter((d: unknown) => Number.isInteger(d) && (d as number) >= 0 && (d as number) <= 6));
   }
-  if (body.targetAccountId != null) {
-    const acct = (await db.select().from(accounts)
-      .where(and(eq(accounts.id, Number(body.targetAccountId)), eq(accounts.userId, session.userId))).limit(1))[0];
-    // Only accept a YouTube account the user owns — mirrors the create route.
-    if (acct && acct.platform === "youtube") patch.targetAccountId = acct.id;
+  if (body.targets !== undefined || body.targetAccountId != null) {
+    const resolved = await resolvePilotTargets(session.userId, body.targets, body.targetAccountId);
+    if ("error" in resolved) return NextResponse.json({ error: resolved.error }, { status: 400 });
+    patch.targets = JSON.stringify(resolved.targets);
+    patch.targetAccountId = resolved.targets[0].accountId;
   }
   if (body.template !== undefined) patch.template = await cleanPilotTemplate(session.userId, body.template);
   // Re-enabling a paused schedule should make it run soon rather than wait.

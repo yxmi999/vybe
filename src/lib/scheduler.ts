@@ -7,6 +7,31 @@ import * as twitter from "./platforms/twitter";
 import * as tiktok from "./platforms/tiktok";
 import * as youtube from "./platforms/youtube";
 import { getFreshInstagramToken, instagramErrorMessage } from "./instagram-account";
+import { getTiktokAccount, tiktokErrorMessage } from "./tiktok-account";
+import { resolveToTempFile } from "./storage";
+import os from "os";
+import path from "path";
+import { readFile, unlink } from "fs/promises";
+
+const MIME: Record<string, string> = {
+  mp4: "video/mp4", mov: "video/quicktime", webm: "video/webm", m4v: "video/mp4",
+  jpg: "image/jpeg", jpeg: "image/jpeg", png: "image/png", gif: "image/gif", webp: "image/webp",
+};
+function mimeOf(url: string): string {
+  const ext = url.split("?")[0].split(".").pop()?.toLowerCase() ?? "";
+  return MIME[ext] ?? "application/octet-stream";
+}
+
+/** Read a stored media file (local /uploads/ or blob URL) into memory. */
+async function loadMedia(url: string): Promise<Buffer> {
+  const tmp = path.join(os.tmpdir(), `vybe-post-${Date.now()}-${Math.random().toString(36).slice(2)}`);
+  try {
+    await resolveToTempFile(url, tmp);
+    return await readFile(tmp);
+  } finally {
+    unlink(tmp).catch(() => {});
+  }
+}
 
 const TRANSIENT_CODES = new Set(["ENOTFOUND", "ECONNRESET", "ETIMEDOUT", "ECONNREFUSED", "EAI_AGAIN"]);
 
@@ -123,12 +148,21 @@ async function publishClaimed(post: PostRow, account: AccountRow) {
     try {
       const mediaUrls: string[] = post.mediaUrls ? JSON.parse(post.mediaUrls) : [];
       let platformPostId: string | null = null;
+      let metaPatch: Record<string, unknown> | null = null;
 
       if (account.platform === "twitter") {
         const twitterToken = await getFreshTwitterToken(account);
         try {
+          // One video, or up to 4 images, uploaded first and attached.
+          const video = mediaUrls.find(instagram.isVideoUrl);
+          const toUpload = video ? [video] : mediaUrls.slice(0, 4);
+          const mediaIds: string[] = [];
+          for (const url of toUpload) {
+            const buf = await loadMedia(url);
+            mediaIds.push(await twitter.uploadMedia(twitterToken, buf, mimeOf(url)));
+          }
           platformPostId = await withRetry(() =>
-            twitter.publishTweet(twitterToken, post.content)
+            twitter.publishTweet(twitterToken, post.content, mediaIds)
           );
         } catch (err: unknown) {
           const msg = err instanceof Error ? err.message : String(err);
@@ -157,7 +191,19 @@ async function publishClaimed(post: PostRow, account: AccountRow) {
           throw new Error(instagramErrorMessage(err));
         }
       } else if (account.platform === "tiktok") {
-        throw new Error("TikTok video upload requires direct file upload — not yet supported in the scheduler.");
+        // Scheduled TikToks go to the creator's TikTok inbox as a draft: TikTok
+        // notifies them and they finish posting in the app. (Publishing straight
+        // to the profile needs TikTok's posting screen, so it's "Post now" only.)
+        const video = mediaUrls.find(instagram.isVideoUrl);
+        if (!video) throw new Error("TikTok needs a video.");
+        try {
+          const tt = await getTiktokAccount(account.userId!, account.id);
+          if (!tt) throw new Error("TikTok account not found — reconnect it on the Accounts page.");
+          const publishId = await tiktok.postVideo(tt.accessToken, await loadMedia(video), "inbox");
+          metaPatch = { mode: "inbox", publishId };
+        } catch (err) {
+          throw new Error(tiktokErrorMessage(err));
+        }
       } else if (account.platform === "youtube") {
         const videoPath = mediaUrls[0];
         if (!videoPath) throw new Error("YouTube requires a video file. Upload a video in the compose form.");
@@ -180,7 +226,10 @@ async function publishClaimed(post: PostRow, account: AccountRow) {
 
       await db
         .update(posts)
-        .set({ status: "published", platformPostId, publishedAt: new Date().toISOString() })
+        .set({
+          status: "published", platformPostId, publishedAt: new Date().toISOString(),
+          ...(metaPatch ? { metadata: JSON.stringify({ ...(post.metadata ? JSON.parse(post.metadata) : {}), ...metaPatch }) } : {}),
+        })
         .where(eq(posts.id, post.id));
 
       if (platformPostId) {
