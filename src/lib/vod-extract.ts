@@ -8,7 +8,7 @@ import path from "path";
 import os from "os";
 import { storeTempFile } from "./storage";
 import { withRenderSlot } from "./render-gate";
-import { KICK_UA, kickGet } from "./kick";
+import { KICK_UA, kickFetchText, getKickPlayback } from "./kick";
 import { getVideoInfo as getYoutubeInfo } from "./youtube";
 import { getRumbleVideoInfo, getRumbleMediaUrls } from "./rumble";
 
@@ -76,6 +76,15 @@ export type HlsVariant = { uri: string; width: number; height: number };
  * still surfaces a clear message instead of the raw fetch error.
  */
 async function fetchPlaylistText(masterUrl: string): Promise<string> {
+  // Kick serves VOD manifests from web.kick.com, which blocks Node's TLS
+  // fingerprint — go through the same curl fallback as the Kick API.
+  if (/(^|\.)kick\.com$/i.test(new URL(masterUrl).hostname) && !/^clips\./i.test(new URL(masterUrl).hostname)) {
+    const res = await kickFetchText(masterUrl, { accept: "*/*" });
+    if (res.status < 200 || res.status >= 300 || !res.body.startsWith("#EXTM3U")) {
+      throw new Error(`Could not load the VOD playlist (${res.status || "network error"})`);
+    }
+    return res.body;
+  }
   let masterRes: Response;
   try {
     masterRes = await fetch(masterUrl, { headers: { "User-Agent": KICK_UA }, cache: "no-store" });
@@ -351,32 +360,14 @@ export async function extractTwitchVodSection(
 
 // ─── Kick ─────────────────────────────────────────────────────────────────────
 
-type KickVodInfo = {
-  source?: string;
-  livestream?: {
-    session_title?: string;
-    channel?: { slug?: string; user?: { username?: string } };
-    thumbnail?: string | { src?: string } | null;
-  };
-};
-
-async function fetchKickVod(uuid: string): Promise<KickVodInfo> {
-  const vidRes = await kickGet(`v1/video/${encodeURIComponent(uuid)}`);
-  if (vidRes.status === 404) throw new Error("VOD not found on Kick — it may have been deleted.");
-  if (!vidRes.ok) throw new Error(`Kick returned ${vidRes.status} for the VOD lookup`);
-  const vod = vidRes.data as KickVodInfo;
-  if (!vod.source) throw new Error("This VOD has no playable source (it may be pruned or subscriber-only).");
-  return vod;
-}
-
 /** Kick VOD's HLS master URL — for callers (e.g. the audio-energy scanner) that don't need the rest of the VOD metadata. */
 export async function getKickVodSource(uuid: string): Promise<string> {
-  return (await fetchKickVod(uuid)).source!;
+  return (await getKickPlayback(uuid)).vodUrl;
 }
 
 export async function extractKickVodSection(uuid: string, startSec: number, durSec: number, opts: ExtractOpts = {}): Promise<VodSection> {
-  const vod = await fetchKickVod(uuid);
-  const variant = await pickHlsVariant(vod.source!);
+  const vod = await getKickPlayback(uuid);
+  const variant = await pickHlsVariant(vod.vodUrl);
   const base = `vybe-${Date.now()}-vod-${uuid.slice(0, 8)}`;
   const tmpPath = path.join(os.tmpdir(), `${base}.mp4`);
   await cutHlsToFile(variant.uri, startSec, durSec, tmpPath);
@@ -387,15 +378,13 @@ export async function extractKickVodSection(uuid: string, startSec: number, durS
   const { unlink } = await import("fs/promises");
   await unlink(tmpPath).catch(() => {});
 
-  const ls = vod.livestream;
-  const thumb = typeof ls?.thumbnail === "string" ? ls.thumbnail : ls?.thumbnail?.src ?? "";
   return {
     platform: "kick",
-    title: `${ls?.session_title ?? "Stream highlight"} — ${hms(startSec)}`,
+    title: `${vod.title} — ${hms(startSec)}`,
     duration: durSec,
-    thumbnailUrl: thumb,
+    thumbnailUrl: vod.thumbnail,
     videoUrl: storedUrl,
-    streamer: ls?.channel?.user?.username ?? ls?.channel?.slug ?? "Unknown",
+    streamer: vod.channelName || "Unknown",
     clipPageUrl: `https://kick.com/video/${uuid}`,
     alreadySaved: true,
     width: variant.width,

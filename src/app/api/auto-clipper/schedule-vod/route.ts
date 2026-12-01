@@ -28,7 +28,10 @@ const PLATFORMS: VodPlatform[] = ["twitch", "kick", "youtube", "rumble"];
 // content-appropriate length instead of one fixed length for all of them.
 const AUTO_RAW_WINDOW = 90;
 
-type MomentIn = { t: number; kind?: string };
+// start/len: a window the user adjusted by hand on the moment card — cut
+// exactly that (no silence snapping, which could trim their extra seconds off).
+type MomentIn = { t: number; kind?: string; start?: number; len?: number };
+const MAX_MANUAL_LEN = 300;
 
 export async function POST(req: NextRequest) {
   const session = await getServerSession();
@@ -103,15 +106,17 @@ export async function POST(req: NextRequest) {
     // Chat reacts a beat after the moment (lead the peak); a replay peak *is* the
     // moment, so center on it. Mirrors the editor's openMoment().
     const lead = m.kind === "replay" ? 0.5 : 0.55;
-    const start = Math.max(0, Math.round(m.t - len * lead));
+    const manual = Number.isFinite(m.start) && Number.isFinite(m.len) && Number(m.len) >= 5;
+    const start = manual ? Math.max(0, Math.round(Number(m.start))) : Math.max(0, Math.round(m.t - len * lead));
+    const secLen = manual ? Math.min(MAX_MANUAL_LEN, Math.round(Number(m.len))) : len;
     try {
       // Auto mode: analyse the raw cut for silence and snap trimStart/trimEnd
       // to the natural pause boundaries around the peak, so this clip's final
       // length reflects its own content instead of the batch's fixed length.
-      const section = await extractVodSection(src.platform, src.vodRef, start, len, auto ? { peakOffset: m.t - start } : {});
+      const section = await extractVodSection(src.platform, src.vodRef, start, secLen, auto && !manual ? { peakOffset: m.t - start } : {});
       const title = (vodTitle || section.title).slice(0, 90);
       const clipStart = section.trimStart ?? 0;
-      const clipEnd = section.trimEnd ?? len;
+      const clipEnd = section.trimEnd ?? secLen;
 
       // With a style: the AI edits the cut (hook trim, punch-ins, captions,
       // look). Without one: a plain post-ready vertical center-crop.
@@ -122,7 +127,7 @@ export async function POST(req: NextRequest) {
       if (style) {
         const styled = await buildStyledRender({
           videoUrl: section.videoUrl,
-          clip: { title, platform: src.platform, duration: len, streamer: "" },
+          clip: { title, platform: src.platform, duration: secLen, streamer: "" },
           trimStart: clipStart, trimEnd: clipEnd, style,
         });
         edit = styled.fields;
@@ -137,7 +142,7 @@ export async function POST(req: NextRequest) {
         videoUrl: section.videoUrl,
         srcW: section.width,
         srcH: section.height,
-        duration: len,
+        duration: secLen,
         title,
       });
 

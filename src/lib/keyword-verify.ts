@@ -16,22 +16,15 @@ import ffmpeg from "fluent-ffmpeg";
 import { extractVodSection, type VodPlatform } from "./vod-extract";
 import { resolveToTempFile, deleteStored } from "./storage";
 import { groqAvailable, transcribe, speechWords } from "./groq";
+import { whichKeywords } from "./keyword-match";
 
-// Lowercase, strip punctuation/accents, collapse spaces.
-function norm(s: string): string {
-  return s.toLowerCase().normalize("NFKD").replace(/[̀-ͯ]/g, "").replace(/[^a-z0-9\s]+/g, " ").replace(/\s+/g, " ").trim();
-}
-// "skins" → "skin", "streamer's" → "streamer" — so obvious variants match.
-const stem = (w: string) => w.replace(/(?:'s|s)$/, "");
-
-/** Which keywords/phrases actually appear in a Whisper transcript. */
+/**
+ * Which keywords/phrases appear in a Whisper transcript — the same fuzzy
+ * matcher chat uses (plurals, "biggest win" ≈ "big win", "1000x"), so a
+ * keyword confirmed in chat and in speech means the same thing.
+ */
 export function keywordsInTranscript(text: string, keywords: string[]): string[] {
-  const words = norm(text).split(" ").filter(Boolean).map(stem);
-  const hay = ` ${words.join(" ")} `;
-  return keywords.filter((k) => {
-    const phrase = norm(k).split(" ").filter(Boolean).map(stem).join(" ");
-    return phrase.length > 0 && hay.includes(` ${phrase} `);
-  });
+  return whichKeywords(text, keywords);
 }
 
 ffmpeg.setFfmpegPath(ffmpegInstaller.path);

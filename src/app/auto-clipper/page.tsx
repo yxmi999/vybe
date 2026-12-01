@@ -10,6 +10,7 @@ import {
 import { formatDistanceToNow, format } from "date-fns";
 import { parseJsonResponse } from "@/lib/utils";
 import { useStyles, CopyStyleModal, StyleThumb, StyleTags } from "@/app/clips/StyleStudio";
+import KeywordPicker, { MAX_KEYWORDS } from "./KeywordPicker";
 
 type Clip = {
   id: string;
@@ -43,6 +44,7 @@ type Moment = {
   keywordHit?: boolean;        // chat mentioned one of your requested keywords
   keywordMatch?: boolean;      // transcript-confirmed: a keyword was actually said
   matchedKeywords?: string[];  // which requested keywords were confirmed
+  chatKeywords?: string[];     // which requested keywords chat used here
 };
 
 // Kick only buckets time as day/week/month/all, so its last option reads
@@ -114,7 +116,25 @@ export default function AutoClipperPage() {
   const [days, setDays] = useState(7);
   const [limit, setLimit] = useState(10);
   const [clipLen, setClipLen] = useState<number | "auto" | "full">("auto");
-  const [keywords, setKeywords] = useState("");
+  // Remembered per browser so a slots streamer's "big win" list sticks around.
+  const [keywords, setKeywordsState] = useState<string[]>([]);
+  useEffect(() => {
+    // After mount (server HTML has no storage); deferred so it isn't a sync setState in the effect.
+    const t = setTimeout(() => {
+      try {
+        const v = JSON.parse(localStorage.getItem("vybe.autoclipper.keywords") ?? "[]");
+        if (Array.isArray(v) && v.length) setKeywordsState(v.filter((x) => typeof x === "string").slice(0, MAX_KEYWORDS));
+      } catch { /* storage blocked */ }
+    }, 0);
+    return () => clearTimeout(t);
+  }, []);
+  function setKeywords(v: string[]) {
+    setKeywordsState(v);
+    try { localStorage.setItem("vybe.autoclipper.keywords", JSON.stringify(v)); } catch { /* private mode */ }
+  }
+  // Keywords the last scan ran with (results filter + notes use these, not the live edit).
+  const [scannedKeywords, setScannedKeywords] = useState<string[]>([]);
+  const [onlyKeyword, setOnlyKeyword] = useState(false);
 
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
@@ -131,6 +151,9 @@ export default function AutoClipperPage() {
   // ── Preview modal: cut the moment's window server-side and play it back
   //    before committing to opening the (separate-tab) editor. ──
   const [previewMoment, setPreviewMoment] = useState<Moment | null>(null);
+  // Per-moment hand adjustments to the cut window, in seconds (keyed by moment time):
+  // before > 0 starts earlier, after > 0 ends later; negatives tighten it.
+  const [adj, setAdj] = useState<Record<number, Adjust>>({});
   const [previewLoading, setPreviewLoading] = useState(false);
   const [previewError, setPreviewError] = useState("");
   const [previewResult, setPreviewResult] = useState<{
@@ -251,9 +274,10 @@ export default function AutoClipperPage() {
 
   async function scanVod(v: Vod) {
     if (analyzing || (platform === "kick" && !info?.id)) return;
-    setSelectedVod(v); setMoments([]); setMomentNote(""); setError(""); setAnalyzing(true);
+    setSelectedVod(v); setMoments([]); setMomentNote(""); setError(""); setAnalyzing(true); setAdj({});
     try {
-      const kw = keywords.split(",").map((k) => k.trim()).filter(Boolean);
+      const kw = keywords;
+      setScannedKeywords(kw); setOnlyKeyword(false);
       const body =
         platform === "twitch" ? { videoId: v.uuid, durationSec: v.durationSec, count: limit, keywords: kw }
         : platform === "youtube" ? { videoId: v.uuid, durationSec: v.durationSec, count: limit, keywords: kw }
@@ -299,19 +323,44 @@ export default function AutoClipperPage() {
   // a generous 90s window and asks the server to snap it to the nearest
   // natural pause; "full" just hands back the widest window the pipeline
   // supports (5 min) with no snapping, for a fully manual trim in the editor.
-  function momentWindow(m: Moment) {
+  function momentWindow(m: Moment, override?: Adjust) {
     const len = clipLen === "auto" ? 90 : clipLen === "full" ? FULL_WINDOW_SEC : clipLen;
     // Chat reacts a beat after the moment (so lead the peak), but a replay peak
     // *is* the moment, so center the window on it instead.
     const lead = m.kind === "replay" ? 0.5 : 0.55;
-    const start = Math.max(0, Math.round(m.t - len * lead));
-    const peak = clipLen === "auto" ? Math.round(m.t - start) : undefined;
-    return { start, len, peak };
+    const baseStart = Math.max(0, Math.round(m.t - len * lead));
+    const a = override ?? adj[m.t];
+    if (!a || (a.before === 0 && a.after === 0)) {
+      const peak = clipLen === "auto" ? Math.round(m.t - baseStart) : undefined;
+      return { start: baseStart, len, peak, adjusted: false };
+    }
+    // Hand-adjusted: cut exactly this window (no pause-snapping, which could
+    // trim the seconds the user just added back off).
+    const vodEnd = selectedVod?.durationSec || Infinity;
+    const start = Math.max(0, baseStart - a.before);
+    const end = Math.min(vodEnd, Math.max(start + MIN_WINDOW, baseStart + len + a.after));
+    return { start, len: Math.round(end - start), peak: undefined, adjusted: true };
   }
 
-  function momentVodUrl(m: Moment): string {
+  // The adjustment one nudge would produce, or null when it wouldn't change
+  // the window or would leave the valid range (10s–5min, inside the stream).
+  function nudged(m: Moment, side: "before" | "after", delta: number): Adjust | null {
+    const cur = adj[m.t] ?? { before: 0, after: 0 };
+    const next = { ...cur, [side]: cur[side] + delta };
+    const was = momentWindow(m, cur);
+    const w = momentWindow(m, next);
+    const changed = w.start !== was.start || w.len !== was.len;
+    return changed && w.len >= MIN_WINDOW && w.len <= FULL_WINDOW_SEC ? next : null;
+  }
+  function nudge(m: Moment, side: "before" | "after", delta: number): Adjust | null {
+    const next = nudged(m, side, delta);
+    if (next) setAdj((p) => ({ ...p, [m.t]: next }));
+    return next;
+  }
+
+  function momentVodUrl(m: Moment, override?: Adjust): string {
     if (!selectedVod) return "";
-    const { start, len, peak } = momentWindow(m);
+    const { start, len, peak } = momentWindow(m, override);
     const vodUrl =
       platform === "twitch" ? `https://www.twitch.tv/videos/${selectedVod.uuid}`
       : platform === "youtube" ? `https://www.youtube.com/watch?v=${selectedVod.uuid}`
@@ -322,7 +371,7 @@ export default function AutoClipperPage() {
     return `${vodUrl}${sep}t=${start}&d=${len}${peakParam}`;
   }
 
-  async function openPreview(m: Moment) {
+  async function openPreview(m: Moment, override?: Adjust) {
     setPreviewMoment(m);
     setPreviewResult(null);
     setPreviewError("");
@@ -331,7 +380,7 @@ export default function AutoClipperPage() {
       const res = await fetch("/api/clips/fetch", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ url: momentVodUrl(m) }),
+        body: JSON.stringify({ url: momentVodUrl(m, override) }),
       });
       const data = await parseJsonResponse(res);
       if (!res.ok) throw new Error(data.error ?? "Could not cut a preview");
@@ -381,7 +430,10 @@ export default function AutoClipperPage() {
           vodRef: selectedVod.uuid,
           vodTitle: selectedVod.title,
           accountId: weekAccountId ?? undefined,
-          moments: moments.slice(0, Math.min(weekCount, weekMax)).map((m) => ({ t: m.t, kind: m.kind })),
+          moments: moments.slice(0, Math.min(weekCount, weekMax)).map((m) => {
+            const w = momentWindow(m);
+            return w.adjusted ? { t: m.t, kind: m.kind, start: w.start, len: w.len } : { t: m.t, kind: m.kind };
+          }),
           postTimes: [weekTime],
           startDate: weekStart,
           timezone: Intl.DateTimeFormat().resolvedOptions().timeZone,
@@ -470,86 +522,57 @@ export default function AutoClipperPage() {
             />
           </div>
 
-          <div className="flex flex-wrap items-end gap-4">
+          {/* One row of equal-height controls, top-aligned; help text goes on its own line below. */}
+          <div className="flex flex-wrap items-start gap-x-4 gap-y-3">
             {!vodMode && (
-              <div>
-                <p className="text-[10px] uppercase tracking-wider text-white/35 font-semibold mb-1.5">Period</p>
-                <div className="flex rounded-lg overflow-hidden border border-white/[0.08]">
-                  {(PERIODS[platform] ?? PERIODS.twitch).map((p) => (
-                    <button key={p.days} type="button" onClick={() => pickDays(p.days)}
-                      className={`px-3 py-1.5 text-[11px] font-medium transition-colors ${
-                        days === p.days ? "bg-violet-600/25 text-violet-200" : "text-white/35 hover:text-white/60"
-                      }`}>
-                      {p.label}
-                    </button>
-                  ))}
-                </div>
-              </div>
+              <Field label="Period">
+                <Segmented
+                  options={(PERIODS[platform] ?? PERIODS.twitch).map((p) => ({ value: p.days, label: p.label }))}
+                  value={days} onChange={pickDays} />
+              </Field>
             )}
 
-            <div>
-              <p className="text-[10px] uppercase tracking-wider text-white/35 font-semibold mb-1.5">How many</p>
-              <div className="flex rounded-lg overflow-hidden border border-white/[0.08]">
-                {COUNTS.map((c) => (
-                  <button key={c} type="button" onClick={() => (vodMode ? setLimit(c) : pickLimit(c))}
-                    className={`px-3 py-1.5 text-[11px] font-medium tabular-nums transition-colors ${
-                      limit === c ? "bg-violet-600/25 text-violet-200" : "text-white/35 hover:text-white/60"
-                    }`}>
-                    {c}
-                  </button>
-                ))}
-              </div>
-            </div>
+            <Field label="How many">
+              <Segmented options={COUNTS.map((c) => ({ value: c, label: String(c) }))}
+                value={limit} onChange={(c) => (vodMode ? setLimit(c) : pickLimit(c))} />
+            </Field>
 
             {vodMode && (
-              <div>
-                <p className="text-[10px] uppercase tracking-wider text-white/35 font-semibold mb-1.5">Clip length</p>
-                <div className="flex rounded-lg overflow-hidden border border-white/[0.08]">
-                  {CLIP_LENGTHS.map((c) => (
-                    <button key={c} type="button" onClick={() => setClipLen(c)}
-                      className={`px-3 py-1.5 text-[11px] font-medium tabular-nums transition-colors ${
-                        clipLen === c ? "bg-violet-600/25 text-violet-200" : "text-white/35 hover:text-white/60"
-                      }`}>
-                      {c === "auto" ? "Auto" : c === "full" ? "Full" : `${c}s`}
-                    </button>
-                  ))}
-                </div>
-                {clipLen === "auto" && (
-                  <p className="text-[9px] text-white/25 leading-relaxed mt-1.5">
-                    Each clip&apos;s length is picked per moment, snapped to the nearest natural pause.
-                  </p>
-                )}
-                {clipLen === "full" && (
-                  <p className="text-[9px] text-white/25 leading-relaxed mt-1.5">
-                    Cuts a wide {FULL_WINDOW_SEC / 60}-min window around the moment — no length is picked for you, trim the exact start/end yourself in the editor.
-                  </p>
-                )}
-              </div>
+              <Field label="Clip length">
+                <Segmented
+                  options={CLIP_LENGTHS.map((c) => ({ value: c, label: c === "auto" ? "Auto" : c === "full" ? "Full" : `${c}s` }))}
+                  value={clipLen} onChange={setClipLen} />
+              </Field>
             )}
 
-            {vodMode && (
-              <div className="flex-1 min-w-[200px]">
-                <p className="text-[10px] uppercase tracking-wider text-white/35 font-semibold mb-1.5">Keywords (optional)</p>
-                <input
-                  value={keywords}
-                  onChange={(e) => setKeywords(e.target.value)}
-                  placeholder="e.g. clutch, backflip, giveaway"
-                  className="w-full bg-black/30 border border-white/[0.08] rounded-lg px-3 py-1.5 text-[11px] text-white/80 placeholder:text-white/25 outline-none focus:border-violet-500/40 transition-colors"
-                />
-              </div>
-            )}
-
-            <button
-              type="submit"
-              disabled={loading || !channel.trim()}
-              className="ml-auto flex items-center gap-2 px-5 py-2.5 bg-violet-600 hover:bg-violet-500 disabled:opacity-40 text-white rounded-xl text-sm font-semibold transition-colors shadow-[0_0_20px_rgba(51,92,186,0.25)] disabled:shadow-none"
-            >
-              {loading ? <Loader2 size={15} className="animate-spin" /> : <Wand2 size={15} />}
-              {loading
-                ? (vodMode ? (scanOnly ? "Loading…" : "Loading streams…") : "Finding clips…")
-                : (vodMode ? (isRumble ? "Find video" : scanOnly ? "Find videos" : "Find streams") : "Find clips")}
-            </button>
+            {/* Spacer label keeps the button on the same line as the controls. */}
+            <Field label={" "} className="ml-auto max-sm:w-full">
+              <button
+                type="submit"
+                disabled={loading || !channel.trim()}
+                className="h-9 w-full sm:w-auto flex items-center justify-center gap-2 px-5 bg-violet-600 hover:bg-violet-500 disabled:opacity-40 text-white rounded-lg text-sm font-semibold transition-colors shadow-[0_0_20px_rgba(51,92,186,0.25)] disabled:shadow-none whitespace-nowrap"
+              >
+                {loading ? <Loader2 size={15} className="animate-spin" /> : <Wand2 size={15} />}
+                {loading
+                  ? (vodMode ? (scanOnly ? "Loading…" : "Loading streams…") : "Finding clips…")
+                  : (vodMode ? (isRumble ? "Find video" : scanOnly ? "Find videos" : "Find streams") : "Find clips")}
+              </button>
+            </Field>
           </div>
+
+          {vodMode && (
+            <div className="mt-4 pt-4 border-t border-white/[0.05]">
+              <KeywordPicker value={keywords} onChange={setKeywords} />
+            </div>
+          )}
+
+          {vodMode && (clipLen === "auto" || clipLen === "full") && (
+            <p className="text-[11px] text-white/30 leading-relaxed mt-3 pt-3 border-t border-white/[0.05]">
+              {clipLen === "auto"
+                ? "Auto: each clip's length is picked per moment, snapped to the nearest natural pause."
+                : `Full: cuts a wide ${FULL_WINDOW_SEC / 60}-min window around the moment — trim the exact start/end yourself in the editor.`}
+            </p>
+          )}
         </form>
 
         {error && (
@@ -747,8 +770,33 @@ export default function AutoClipperPage() {
                 )}
               </div>
 
+              {scannedKeywords.length > 0 && (() => {
+                const hits = moments.filter((m) => m.keywordMatch || m.keywordHit).length;
+                return (
+                  <div className="mb-3 flex flex-wrap items-center gap-2">
+                    <div className="flex h-8 rounded-lg overflow-hidden border border-white/[0.08] bg-black/20" role="radiogroup" aria-label="Show">
+                      {([[false, `All moments · ${moments.length}`], [true, `Keyword matches · ${hits}`]] as const).map(([v, l]) => (
+                        <button key={String(v)} type="button" role="radio" aria-checked={onlyKeyword === v}
+                          disabled={v && hits === 0} onClick={() => setOnlyKeyword(v)}
+                          className={`px-3 text-[12px] font-medium transition-colors disabled:opacity-40 disabled:cursor-not-allowed ${
+                            onlyKeyword === v ? "bg-violet-600/25 text-violet-200" : "text-white/45 hover:text-white/75"}`}>
+                          {l}
+                        </button>
+                      ))}
+                    </div>
+                    <span className="text-[11px] text-white/30 truncate">Looking for: {scannedKeywords.join(", ")}</span>
+                    {hits === 0 && (
+                      <p className="w-full text-[11px] text-amber-200/80 bg-amber-500/[0.06] border border-amber-500/20 rounded-lg px-3 py-2 leading-relaxed">
+                        No moment matched your keywords, so these are the stream&apos;s best moments overall. Try a pack (e.g. 🎰 Big wins or 👏 Hype emotes),
+                        or words chat actually spams — then re-scan.
+                      </p>
+                    )}
+                  </div>
+                );
+              })()}
+
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                {moments.map((m) => (
+                {moments.filter((m) => !onlyKeyword || m.keywordMatch || m.keywordHit).map((m) => (
                   <div key={m.rank} className="bg-d12 border border-white/[0.06] rounded-2xl p-4 hover:border-white/[0.12] transition-colors flex flex-col">
                     <div className="flex items-center gap-2.5 mb-2">
                       {m.rank === 1 ? (
@@ -800,6 +848,29 @@ export default function AutoClipperPage() {
                         ))}
                       </div>
                     ) : null}
+                    <WindowAdjuster
+                      window={momentWindow(m)} peak={m.t}
+                      onNudge={(side, d) => nudge(m, side, d)}
+                      canNudge={(side, d) => !!nudged(m, side, d)}
+                      onReset={() => setAdj((p) => { const n = { ...p }; delete n[m.t]; return n; })}
+                    />
+                    {(() => {
+                      const said = m.matchedKeywords ?? [];
+                      const chat = (m.chatKeywords ?? []).filter((k) => !said.includes(k));
+                      if (!said.length && !chat.length) return null;
+                      return (
+                        <div className="mb-3 flex flex-wrap gap-1">
+                          {said.map((k) => (
+                            <span key={`s-${k}`} title="Said on stream (transcript)"
+                              className="text-[10px] px-1.5 py-0.5 rounded-md bg-emerald-500/15 border border-emerald-400/25 text-emerald-200">🎙 {k}</span>
+                          ))}
+                          {chat.map((k) => (
+                            <span key={`c-${k}`} title="Mentioned in chat"
+                              className="text-[10px] px-1.5 py-0.5 rounded-md bg-white/[0.05] border border-white/[0.08] text-white/60">💬 {k}</span>
+                          ))}
+                        </div>
+                      );
+                    })()}
                     <div className="mt-auto flex items-center gap-2">
                       <button
                         onClick={() => openPreview(m)}
@@ -997,6 +1068,21 @@ export default function AutoClipperPage() {
                     autoPlay
                     className="w-full rounded-xl bg-black max-h-[60vh]"
                   />
+                  <div className="mt-3 flex flex-wrap items-center gap-2">
+                    <span className="text-[11px] text-white/40">Need more?</span>
+                    {([["before", "+15s before"], ["after", "+15s after"]] as const).map(([side, label]) => (
+                      <button key={side} type="button"
+                        disabled={!nudged(previewMoment, side, NUDGE)}
+                        onClick={() => { const next = nudge(previewMoment, side, NUDGE); if (next) openPreview(previewMoment, next); }}
+                        className="h-8 px-3 rounded-lg bg-white/[0.06] hover:bg-white/[0.1] border border-white/[0.08] text-[12px] font-medium text-white/75 transition-colors disabled:opacity-30 disabled:pointer-events-none">
+                        {label}
+                      </button>
+                    ))}
+                    {(() => {
+                      const w = momentWindow(previewMoment);
+                      return <span className="ml-auto text-[11px] text-white/30 tabular-nums">{hms(w.start)} → {hms(w.start + w.len)} · {w.len}s</span>;
+                    })()}
+                  </div>
                   {previewResult.trimStart != null && previewResult.trimEnd != null && (
                     <p className="mt-2.5 text-[11px] text-violet-200/70 flex items-center gap-1.5">
                       <Flame size={11} className="text-violet-400/70" />
@@ -1023,6 +1109,80 @@ export default function AutoClipperPage() {
           </div>
         </div>
       )}
+    </div>
+  );
+}
+
+// ── Control row building blocks ─────────────────────────────────────────────
+function Field({ label, className = "", children }: { label: string; className?: string; children: React.ReactNode }) {
+  return (
+    <div className={className}>
+      <p className="text-[10px] uppercase tracking-wider text-white/35 font-semibold mb-1.5 h-3.5 leading-[14px]">{label}</p>
+      {children}
+    </div>
+  );
+}
+
+function Segmented<T extends string | number>({ options, value, onChange }: {
+  options: { value: T; label: string }[]; value: T; onChange: (v: T) => void;
+}) {
+  return (
+    <div className="flex h-9 rounded-lg overflow-hidden border border-white/[0.08] bg-black/20" role="radiogroup">
+      {options.map((o) => (
+        <button key={String(o.value)} type="button" role="radio" aria-checked={value === o.value} onClick={() => onChange(o.value)}
+          className={`px-3 text-[12px] font-medium tabular-nums transition-colors border-l border-white/[0.05] first:border-l-0 ${
+            value === o.value ? "bg-violet-600/25 text-violet-200" : "text-white/40 hover:text-white/70 hover:bg-white/[0.03]"
+          }`}>
+          {o.label}
+        </button>
+      ))}
+    </div>
+  );
+}
+
+type Adjust = { before: number; after: number };
+const MIN_WINDOW = 10;   // shortest cut the adjuster allows, seconds
+const NUDGE = 15;        // seconds per click
+
+// Start/end controls for one moment's cut window, with a bar showing where
+// the detected moment sits inside it.
+function WindowAdjuster({ window: w, peak, onNudge, canNudge, onReset }: {
+  window: { start: number; len: number; adjusted: boolean };
+  peak: number;
+  onNudge: (side: "before" | "after", delta: number) => void;
+  canNudge: (side: "before" | "after", delta: number) => boolean;
+  onReset: () => void;
+}) {
+  const end = w.start + w.len;
+  const peakPct = Math.max(0, Math.min(100, ((peak - w.start) / Math.max(1, w.len)) * 100));
+  const btn = "h-7 px-2 rounded-md text-[11px] font-medium tabular-nums text-white/55 hover:text-white bg-white/[0.04] hover:bg-white/[0.09] border border-white/[0.07] transition-colors disabled:opacity-30 disabled:pointer-events-none";
+  return (
+    <div className="mb-3 rounded-xl border border-white/[0.06] bg-black/20 p-2.5">
+      <div className="flex items-center justify-between mb-2">
+        <span className="text-[10px] uppercase tracking-wider font-semibold text-white/35">Clip window</span>
+        <span className="text-[11px] text-white/50 tabular-nums">
+          {hms(w.start)} → {hms(end)} · <span className="text-white/75">{Math.round(w.len)}s</span>
+          {w.adjusted
+            ? <button type="button" onClick={onReset} className="ml-2 text-violet-300/80 hover:text-violet-200">Reset</button>
+            : <span className="ml-1.5 text-white/25" title="Trimmed to natural pauses when cut">auto</span>}
+        </span>
+      </div>
+      <div className="relative h-1.5 rounded-full bg-violet-500/25 mb-2.5" aria-hidden>
+        <span className="absolute top-1/2 -translate-y-1/2 -translate-x-1/2 w-2.5 h-2.5 rounded-full bg-amber-300 ring-2 ring-black/60"
+          style={{ left: `${peakPct}%` }} title="Detected moment" />
+      </div>
+      <div className="flex items-center justify-between gap-2">
+        <div className="flex items-center gap-1" role="group" aria-label="Clip start">
+          <span className="text-[10px] text-white/30 mr-0.5">Start</span>
+          <button type="button" className={btn} disabled={!canNudge("before", NUDGE)} onClick={() => onNudge("before", NUDGE)} title={`Start ${NUDGE}s earlier`}>−{NUDGE}s</button>
+          <button type="button" className={btn} disabled={!canNudge("before", -NUDGE)} onClick={() => onNudge("before", -NUDGE)} title={`Start ${NUDGE}s later`}>+{NUDGE}s</button>
+        </div>
+        <div className="flex items-center gap-1" role="group" aria-label="Clip end">
+          <span className="text-[10px] text-white/30 mr-0.5">End</span>
+          <button type="button" className={btn} disabled={!canNudge("after", -NUDGE)} onClick={() => onNudge("after", -NUDGE)} title={`End ${NUDGE}s earlier`}>−{NUDGE}s</button>
+          <button type="button" className={btn} disabled={!canNudge("after", NUDGE)} onClick={() => onNudge("after", NUDGE)} title={`End ${NUDGE}s later`}>+{NUDGE}s</button>
+        </div>
+      </div>
     </div>
   );
 }

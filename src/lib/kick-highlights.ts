@@ -6,6 +6,7 @@ import {
   isHype, isClipRequest, matchesKeywords, cleanMessage, smooth, pickPeaks, pMap, sharpnessFactor, median, fuse,
   uniqueChatterFactor, HYPE_WEIGHT, CLIP_REQUEST_WEIGHT, KEYWORD_WEIGHT,
   percentile, normalize01, nearestIndex, mergeCandidateTimes, pickTopSpaced, resortShortlist,
+  keywordPeakTimes, unionTimes, whichKeywords, KEYWORD_HIT_BOOST,
   AUDIO_SIGNAL_WEIGHT, AUDIO_MERGE_WINDOW_SEC,
 } from "./chat-highlights";
 import { tagKeywordMatches } from "./keyword-verify";
@@ -26,6 +27,7 @@ import type { HighlightMoment, ScanResult } from "./twitch-highlights";
 // does it, so both platforms keep ranking moments the same way.
 const WINDOW_SEC = 5;
 const MAX_SAMPLES = 480;   // ≈ one per minute on an 8h VOD
+const MAX_SAMPLES_KEYWORDS = 900; // denser when hunting keywords
 const CONCURRENCY = 16;
 
 type ChatMessage = { content?: string; type?: string; sender?: { username?: string } };
@@ -125,7 +127,8 @@ export async function scanKickVodHighlights(opts: {
 
   // ── Coarse pass: sample chat across the whole timeline, and scan the
   // audio track for loudness (if we have a VOD ref to fetch it), concurrently. ──
-  const step = Math.max(60, Math.ceil(dur / MAX_SAMPLES));
+  // Keyword hunts sample denser: chat naming a moment ("BIG WIN") is short-lived.
+  const step = Math.max(kw.length ? 30 : 60, Math.ceil(dur / (kw.length ? MAX_SAMPLES_KEYWORDS : MAX_SAMPLES)));
   const offsets: number[] = [];
   for (let t = 30; t < dur - WINDOW_SEC; t += step) offsets.push(t);
 
@@ -187,7 +190,13 @@ export async function scanKickVodHighlights(opts: {
   const smoothed = smooth(scored.map((x) => x.score));
   const minGap = Math.max(180, step * 2);
   const chatPeakIdx = pickPeaks(smoothed, offsets, minGap, want * 2);
-  const chatTimes = chatPeakIdx.map((i) => offsets[i]);
+  // Plus the windows where chat names the user's keywords most — considered
+  // even when chat isn't unusually fast there.
+  const chatTimes = unionTimes(
+    chatPeakIdx.map((i) => offsets[i]),
+    kw.length ? keywordPeakTimes(scored, offsets, minGap, want * 2) : [],
+    AUDIO_MERGE_WINDOW_SEC,
+  );
 
   let audioTimes: number[] = [];
   if (audio) {
@@ -246,7 +255,8 @@ export async function scanKickVodHighlights(opts: {
 
   // Re-space across the merged union — chat-only and audio-only peaks were
   // each spaced within their own channel but not against each other.
-  const spaced = pickTopSpaced(refined, (c) => c.fused, minGap, want);
+  // A chat keyword mention is an explicit "this is what I want" — weigh it in.
+  const spaced = pickTopSpaced(refined, (c) => c.fused * (c.keywordHit ? KEYWORD_HIT_BOOST : 1), minGap, want);
 
   const moments: HighlightMoment[] = spaced
     .sort((a, b) => b.fused - a.fused)
@@ -255,7 +265,10 @@ export async function scanKickVodHighlights(opts: {
       t: m.t,
       score: Math.round(m.fused),
       msgsPer5: m.msgsPer5,
-      sampleMessages: [...new Set(m.msgs.map((x) => cleanMessage(x.text)).filter(Boolean))].slice(0, 3),
+      // Keyword messages first, so the card shows why it matched.
+      sampleMessages: [...new Set([...m.msgs].sort((a, b) => Number(whichKeywords(b.text, kw).length > 0) - Number(whichKeywords(a.text, kw).length > 0))
+        .map((x) => cleanMessage(x.text)).filter(Boolean))].slice(0, 3),
+      chatKeywords: kw.length ? [...new Set(m.msgs.flatMap((x) => whichKeywords(x.text, kw)))] : undefined,
       clipRequested: m.clipRequested,
       keywordHit: m.keywordHit,
       audioLevel: m.audioLevel,

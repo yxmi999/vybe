@@ -1,10 +1,14 @@
+import { matchesKeywordList, whichKeywords } from "./keyword-match";
+
 // Shared chat-spike highlight detection, used by the Kick and Twitch
 // VOD-scanning routes. Both sample chat rate across a VOD's timeline; the
 // spikes — boosted when chat is spamming hype — are the clippable moments.
 
 // Emote spam and hype phrases that mark a clippable moment. Kick renders
 // emotes as "[emote:123:KEKW]" so matching the name catches both forms.
-const HYPE_RE = /KEKW|OMEGALUL|LULW?|LMF?A+O+|WTF|NO ?WAY|INSANE|HOLY|POGG?(ERS)?|PEPELAUGH|ICANT|HUH+|COOKED|😂|💀/i;
+// Celebration emotes (Clap / EZ Clap / peepoClap / PogU / catJAM / LETSGO…)
+// count too — they're how chat cheers a win.
+const HYPE_RE = /KEKW|OMEGALUL|LULW?|LMF?A+O+|WTF|NO ?WAY|INSANE|HOLY|POGG?(ERS|U)?|PEPELAUGH|ICANT|HUH+|COOKED|CLAP|\bEZ\b|CATJAM|LETS+ ?GO+|GIGACHAD|HYPE|😂|💀|👏|🔥|🎉|💰/i;
 const W_SPAM_RE = /^[wW]+$/;
 
 // An explicit ask for chat to clip THIS moment — the strongest human signal a
@@ -49,17 +53,21 @@ export const MAX_REACTION_CHECKS = 8;
 // gives at intensity 100, applied in resortShortlist().
 export const REACTION_BOOST = 0.5;
 
-/** Case-insensitive substring match against any of the given keywords/phrases. */
+/**
+ * Does a chat message mention any of the keywords? Fuzzy in the ways chat
+ * writes (caps, stretched letters, plurals, glued phrases, emotes,
+ * multipliers like "1000x") — see ./keyword-match.
+ */
 export function matchesKeywords(content: string, keywords: string[]): boolean {
-  if (keywords.length === 0) return false;
-  const lower = content.toLowerCase();
-  return keywords.some((k) => lower.includes(k.toLowerCase()));
+  return matchesKeywordList(content, keywords);
 }
+export { whichKeywords };
 
 /**
  * Parse a user-supplied keyword list (array or comma-separated string) into a
- * trimmed, deduped, capped list. Blank entries are dropped; capped at 8 so a
- * pasted paragraph can't blow up per-window scoring or the transcript-check pass.
+ * trimmed, deduped, capped list. Blank entries are dropped; capped at 16 (room
+ * for a keyword pack plus a few of your own) so a pasted paragraph can't blow
+ * up per-window scoring or the transcript-check pass.
  */
 export function parseKeywords(raw: unknown): string[] {
   const list = Array.isArray(raw) ? raw : typeof raw === "string" ? raw.split(",") : [];
@@ -70,7 +78,7 @@ export function parseKeywords(raw: unknown): string[] {
     if (!k || seen.has(k.toLowerCase())) continue;
     seen.add(k.toLowerCase());
     out.push(k);
-    if (out.length >= 8) break;
+    if (out.length >= 16) break;
   }
   return out;
 }
@@ -259,14 +267,16 @@ export function pickTopSpaced<T extends { t: number }>(
  * without a second blunt "float to top" flattening real score gaps.
  */
 export function resortShortlist<T extends {
-  score: number; keywordMatch?: boolean; reactionConfirmed?: boolean; reactionIntensity?: number;
+  score: number; keywordMatch?: boolean; keywordHit?: boolean; reactionConfirmed?: boolean; reactionIntensity?: number;
 }>(moments: T[]): T[] {
   return moments
     .map((m) => ({
       m,
       boosted: m.score * (1 + (m.reactionConfirmed ? REACTION_BOOST * (m.reactionIntensity ?? 0) / 100 : 0)),
+      // Said on stream (transcript) > mentioned in chat > neither.
+      kw: m.keywordMatch ? 2 : m.keywordHit ? 1 : 0,
     }))
-    .sort((a, b) => (Number(!!b.m.keywordMatch) - Number(!!a.m.keywordMatch)) || (b.boosted - a.boosted))
+    .sort((a, b) => (b.kw - a.kw) || (b.boosted - a.boosted))
     .map(({ m }) => m);
 }
 
@@ -283,3 +293,30 @@ export async function pMap<T, R>(items: T[], fn: (x: T) => Promise<R>, limit: nu
   );
   return out;
 }
+
+/**
+ * Keyword-driven candidates: the sampled windows where chat mentions the
+ * user's keywords most, as times. Merged with the chat-rate peaks so a moment
+ * chat talks about ("BIG WIN", "1000x") is considered even when chat isn't
+ * unusually fast there. Empty without keywords or keyword chat.
+ */
+export function keywordPeakTimes(
+  series: { keywordRatio: number; msgsPer5: number }[],
+  offsets: number[],
+  minGap: number,
+  max: number,
+): number[] {
+  const hits = series.map((x) => x.keywordRatio * Math.max(1, x.msgsPer5));
+  if (!hits.some((h) => h > 0)) return [];
+  return pickPeaks(smooth(hits), offsets, minGap, max).map((i) => offsets[i]);
+}
+
+/** Union of peak-time lists, dropping any time within `window` of one already kept. */
+export function unionTimes(primary: number[], extra: number[], window: number): number[] {
+  const out = [...primary];
+  for (const t of extra) if (out.every((u) => Math.abs(u - t) > window)) out.push(t);
+  return out;
+}
+
+/** Ranking score for the shortlist: a chat keyword mention is a strong, explicit vote. */
+export const KEYWORD_HIT_BOOST = 3;

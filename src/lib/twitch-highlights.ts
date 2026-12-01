@@ -19,6 +19,7 @@ import {
   isHype, isClipRequest, matchesKeywords, cleanMessage, smooth, pickPeaks, pMap, sharpnessFactor, median, fuse,
   uniqueChatterFactor, HYPE_WEIGHT, CLIP_REQUEST_WEIGHT, KEYWORD_WEIGHT,
   percentile, normalize01, nearestIndex, mergeCandidateTimes, pickTopSpaced, resortShortlist,
+  keywordPeakTimes, unionTimes, whichKeywords, KEYWORD_HIT_BOOST,
   AUDIO_SIGNAL_WEIGHT, AUDIO_MERGE_WINDOW_SEC,
 } from "./chat-highlights";
 import { tagKeywordMatches } from "./keyword-verify";
@@ -26,6 +27,7 @@ import { tagReactions } from "./reaction-verify";
 import { scanVodAudioEnergy, type LoudnessScan } from "./audio-signal";
 
 const MAX_SAMPLES = 480;   // ≈ one per minute on an 8h VOD
+const MAX_SAMPLES_KEYWORDS = 720; // denser when hunting keywords
 const BATCH = 10;          // GQL operations per HTTP request
 const CONCURRENCY = 5;     // batches in flight
 
@@ -39,6 +41,7 @@ export type HighlightMoment = {
   keywordHit?: boolean;        // chat mentioned one of the requested keywords
   keywordMatch?: boolean;      // transcript-confirmed: a keyword was actually said
   matchedKeywords?: string[];  // which requested keywords were confirmed
+  chatKeywords?: string[];     // which requested keywords chat used around this moment
   audioLevel?: number;         // 0-100 normalized audio energy near this moment (absent if the audio pass failed)
   audioSpike?: boolean;        // this candidate came from an audio spike with little/no chat contribution
   reactionKind?: string;       // AI-classified reaction ("laughter", "crowd_cheer", "shock_gasp", "hype_yelling", "none")
@@ -161,7 +164,9 @@ export async function scanTwitchVodHighlights(
   // A short window (Live mode's 3–45 min) is sampled densely; a long range
   // (a marathon's recorded-so-far) like a whole VOD.
   const shortWindow = !!range && span <= 3600;
-  const step = shortWindow ? Math.max(20, Math.ceil(span / 60)) : Math.max(60, Math.ceil(span / MAX_SAMPLES));
+  // Keyword hunts sample denser: chat naming a moment ("BIG WIN") is short-lived.
+  const step = shortWindow ? Math.max(20, Math.ceil(span / 60))
+    : Math.max(keywords.length ? 30 : 60, Math.ceil(span / (keywords.length ? MAX_SAMPLES_KEYWORDS : MAX_SAMPLES)));
   const offsets: number[] = [];
   for (let t = Math.max(30, from); t < to - 10; t += step) offsets.push(t);
 
@@ -223,7 +228,13 @@ export async function scanTwitchVodHighlights(
   // Live windows are short — allow closer peaks (still never overlapping clips).
   const minGap = shortWindow ? 90 : Math.max(180, step * 2);
   const chatPeakIdx = pickPeaks(smoothed, offsets, minGap, want * 2);
-  const chatTimes = chatPeakIdx.map((i) => offsets[i]);
+  // Plus the windows where chat names the user's keywords most — considered
+  // even when chat isn't unusually fast there.
+  const chatTimes = unionTimes(
+    chatPeakIdx.map((i) => offsets[i]),
+    keywords.length ? keywordPeakTimes(scored, offsets, minGap, want * 2) : [],
+    AUDIO_MERGE_WINDOW_SEC,
+  );
 
   let audioTimes: number[] = [];
   if (audio) {
@@ -285,7 +296,8 @@ export async function scanTwitchVodHighlights(
 
   // Re-space across the merged union — chat-only and audio-only peaks were
   // each spaced within their own channel but not against each other.
-  const spaced = pickTopSpaced(refined, (c) => c.fused, minGap, want);
+  // A chat keyword mention is an explicit "this is what I want" — weigh it in.
+  const spaced = pickTopSpaced(refined, (c) => c.fused * (c.keywordHit ? KEYWORD_HIT_BOOST : 1), minGap, want);
 
   const moments: HighlightMoment[] = spaced
     .sort((a, b) => b.fused - a.fused)
@@ -294,7 +306,10 @@ export async function scanTwitchVodHighlights(
       t: m.t,
       score: Math.round(m.fused),
       msgsPer5: m.msgsPer5,
-      sampleMessages: [...new Set(m.page.map((x) => cleanMessage(x.text)).filter(Boolean))].slice(0, 3),
+      // Keyword messages first, so the card shows why it matched.
+      sampleMessages: [...new Set([...m.page].sort((a, b) => Number(whichKeywords(b.text, keywords).length > 0) - Number(whichKeywords(a.text, keywords).length > 0))
+        .map((x) => cleanMessage(x.text)).filter(Boolean))].slice(0, 3),
+      chatKeywords: keywords.length ? [...new Set(m.page.flatMap((x) => whichKeywords(x.text, keywords)))] : undefined,
       clipRequested: m.clipRequested,
       keywordHit: m.keywordHit,
       audioLevel: m.audioLevel,

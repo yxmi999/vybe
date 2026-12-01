@@ -17,56 +17,118 @@ const HEADERS = {
 };
 
 export type KickResponse = { status: number; ok: boolean; data: unknown };
+type RawResponse = { status: number; body: string };
 
-async function curlGet(url: string): Promise<KickResponse> {
-  const { stdout } = await execFileP(
-    "curl",
-    [
-      "-s", "-w", "\n%{http_code}",
-      "-H", `User-Agent: ${KICK_UA}`,
-      "-H", "Accept: application/json",
-      "-H", "Accept-Language: en-US,en;q=0.9",
-      "--max-time", "20",
-      url,
-    ],
-    { maxBuffer: 16 * 1024 * 1024 },
-  );
+async function curlRaw(url: string, init: { method?: string; body?: string; accept?: string } = {}): Promise<RawResponse> {
+  const args = [
+    "-s", "-w", "\n%{http_code}",
+    "-H", `User-Agent: ${KICK_UA}`,
+    "-H", `Accept: ${init.accept ?? "application/json"}`,
+    "-H", "Accept-Language: en-US,en;q=0.9",
+    "--max-time", "20",
+  ];
+  if (init.method && init.method !== "GET") args.push("-X", init.method);
+  if (init.body != null) args.push("-H", "Content-Type: application/json", "--data-binary", init.body);
+  args.push(url);
+  const { stdout } = await execFileP("curl", args, { maxBuffer: 16 * 1024 * 1024 });
   const i = stdout.lastIndexOf("\n");
-  const status = Number(stdout.slice(i + 1).trim()) || 0;
-  const body = stdout.slice(0, i);
-  let data: unknown = null;
-  try { data = JSON.parse(body); } catch { /* non-JSON (e.g. a challenge page) */ }
-  return { status, ok: status >= 200 && status < 300 && data !== null, data };
+  return { status: Number(stdout.slice(i + 1).trim()) || 0, body: stdout.slice(0, i) };
 }
 
 // Once Cloudflare 403s a fetch, it will keep doing so — remember it for a
 // while so bulk scans (hundreds of requests) don't pay a wasted fetch each.
 let cfBlockedUntil = 0;
 
-/** GET a Kick API path relative to https://kick.com/api/ — e.g. "v2/channels/xqc". */
-export async function kickGet(path: string): Promise<KickResponse> {
-  const url = `https://kick.com/api/${path}`;
-  if (Date.now() >= cfBlockedUntil) {
+/**
+ * Request a Kick URL as raw text: Node's fetch first (cheap), curl when
+ * Cloudflare rejects Node's TLS fingerprint. Kick's newer web.kick.com API
+ * blocks Node outright, so those calls go straight to curl.
+ */
+export async function kickFetchText(url: string, init: { method?: string; body?: string; accept?: string } = {}): Promise<RawResponse> {
+  const nodeBlocked = /(^|\.)web\.kick\.com$/i.test(new URL(url).hostname);
+  if (!nodeBlocked && Date.now() >= cfBlockedUntil) {
     try {
-      const res = await fetch(url, { headers: HEADERS, cache: "no-store" });
-      if (res.status !== 403) {
-        let data: unknown = null;
-        try { data = await res.json(); } catch { /* ignore */ }
-        return { status: res.status, ok: res.ok && data !== null, data };
-      }
+      const res = await fetch(url, {
+        method: init.method ?? "GET",
+        headers: { ...HEADERS, Accept: init.accept ?? HEADERS.Accept, ...(init.body != null ? { "Content-Type": "application/json" } : {}) },
+        body: init.body,
+        cache: "no-store",
+      });
+      if (res.status !== 403) return { status: res.status, body: await res.text().catch(() => "") };
       cfBlockedUntil = Date.now() + 10 * 60_000;
     } catch { /* network error — let curl try */ }
   }
-  // Cloudflare rejected Node's TLS fingerprint — curl's passes.
   try {
-    return await curlGet(url);
+    return await curlRaw(url, init);
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
-    if (/ENOENT/.test(msg)) {
-      return { status: 0, ok: false, data: { error: "curl is not installed — needed to reach Kick behind Cloudflare." } };
-    }
-    return { status: 0, ok: false, data: null };
+    if (/ENOENT/.test(msg)) throw new Error("curl is not installed — needed to reach Kick behind Cloudflare.");
+    return { status: 0, body: "" };
   }
+}
+
+async function kickJson(url: string, init: { method?: string; body?: string } = {}): Promise<KickResponse> {
+  let raw: RawResponse;
+  try {
+    raw = await kickFetchText(url, init);
+  } catch (err) {
+    return { status: 0, ok: false, data: { error: err instanceof Error ? err.message : String(err) } };
+  }
+  let data: unknown = null;
+  try { data = JSON.parse(raw.body); } catch { /* non-JSON (e.g. a challenge page) */ }
+  return { status: raw.status, ok: raw.status >= 200 && raw.status < 300 && data !== null, data };
+}
+
+/** GET a Kick API path relative to https://kick.com/api/ — e.g. "v2/channels/xqc". */
+export function kickGet(path: string): Promise<KickResponse> {
+  return kickJson(`https://kick.com/api/${path}`);
+}
+
+/** Kick's newer web API (https://web.kick.com/api/…) — VOD lists and playback. */
+export function kickWeb(path: string, body?: unknown): Promise<KickResponse> {
+  return kickJson(`https://web.kick.com/api/${path}`, body === undefined ? {} : { method: "POST", body: JSON.stringify(body) });
+}
+
+export type KickPlayback = {
+  vodUrl: string;          // HLS master playlist
+  title: string;
+  channelId: number;
+  channelName: string;
+  durationSec: number;
+  thumbnail: string;
+};
+
+/**
+ * A VOD's playable source. Kick retired GET /api/v1/video/{uuid} (it now 405s);
+ * the player asks web.kick.com for a playback session instead, keyed by the
+ * VOD id from the web API's video list.
+ */
+export async function getKickPlayback(vodId: string): Promise<KickPlayback> {
+  const res = await kickWeb(`v1/stream/${encodeURIComponent(vodId)}/playback`, {
+    video_player: { player: {} }, video_session: {}, user_session: { non_personalised_ads: true },
+  });
+  const d = res.data as {
+    data?: { type?: string; details?: string };
+    playback_url?: { vod?: string; thumbnail?: string };
+    video_session?: { creator_id?: string; video_series?: string; video_title?: string; video_duration?: number };
+  } | null;
+  if (res.status === 404 || d?.data?.type === "NOT_FOUND") {
+    throw new Error("VOD not found on Kick — it may have been deleted. Reload the VOD list and try again.");
+  }
+  if (res.status === 403 || res.status === 0) throw new KickBlockedError();
+  if (!res.ok) throw new Error(`Kick returned ${res.status} for the VOD lookup`);
+  const vodUrl = d?.playback_url?.vod;
+  if (!vodUrl) throw new Error("This VOD has no playable source (it may be expired or subscriber-only).");
+  const vs = d?.video_session ?? {};
+  return {
+    vodUrl,
+    title: vs.video_title || "Stream highlight",
+    channelId: Number(vs.creator_id) || 0,
+    channelName: vs.video_series || "",
+    durationSec: Number(vs.video_duration) || 0,
+    // playback_url.thumbnail is a sprite-sheet template ("…-{index}.webp") — not usable as-is.
+    thumbnail: /\{index\}/.test(d?.playback_url?.thumbnail ?? "") ? "" : d?.playback_url?.thumbnail || "",
+  };
 }
 
 /** Accepts "xqc", "kick.com/xqc", or a full URL — returns the channel slug. */
@@ -87,8 +149,8 @@ export class KickBlockedError extends Error {
 export type KickChannelInfo = { id: number; slug: string; displayName: string; avatar: string; live: boolean };
 
 export type KickVod = {
-  uuid: string;
-  livestreamId: number;
+  uuid: string;          // web-API VOD id (what getKickPlayback takes)
+  views: number;
   title: string;
   startTime: string;     // ISO
   durationSec: number;
@@ -112,10 +174,10 @@ type RawChannel = {
   id: number; slug: string; livestream?: unknown;
   user?: { username?: string; profile_pic?: string };
 };
+// web.kick.com/api/v1/channels/{id}/videos — the VOD ids the playback API takes.
 type RawVod = {
-  id?: number; session_title?: string; start_time?: string; duration?: number; is_live?: boolean;
-  thumbnail?: string | { src?: string } | null;
-  video?: { uuid?: string; is_private?: boolean; is_pruned?: boolean | null };
+  id?: string; title?: string; start_time?: string; duration?: number; is_live?: boolean;
+  status?: string; viewer_count?: number; thumbnail?: { src?: string } | null;
 };
 type RawClip = {
   id: string; title?: string; clip_url?: string; video_url?: string; view_count?: number; views?: number;
@@ -148,20 +210,22 @@ export async function getKickChannel(slugInput: string): Promise<KickChannelInfo
 export async function getKickVods(slugInput: string): Promise<{ channel: KickChannelInfo; vods: KickVod[] } | null> {
   const channel = await getKickChannel(slugInput);
   if (!channel) return null;
-  const res = await kickGet(`v2/channels/${encodeURIComponent(channel.slug)}/videos`);
+  // The old kick.com/api/v2/…/videos list still answers, but its video uuids
+  // no longer resolve to a playable source — the web API's ids do.
+  const res = await kickWeb(`v1/channels/${channel.id}/videos`);
   if (!check(res)) return { channel, vods: [] };
-  const items = (Array.isArray(res.data) ? res.data : []) as RawVod[];
+  const body = res.data as { data?: RawVod[] } | RawVod[];
+  const items = (Array.isArray(body) ? body : body?.data ?? []) as RawVod[];
   const vods = items
-    .filter((v) => v.video?.uuid && !v.video.is_private && !v.video.is_pruned && v.start_time)
+    .filter((v) => v.id && v.start_time && (v.status ?? "public") === "public")
     .map((v) => ({
-      uuid: v.video!.uuid!,
-      livestreamId: Number(v.id) || 0,
-      title: v.session_title || "Untitled stream",
-      // Kick sends "2026-06-11 22:11:43" — UTC without a zone marker.
-      startTime: `${v.start_time!.replace(" ", "T")}Z`,
-      durationSec: Math.round((v.duration ?? 0) / 1000),
+      uuid: v.id!,
+      views: Number(v.viewer_count) || 0,
+      title: v.title || "Untitled stream",
+      startTime: new Date(Date.parse(v.start_time!.includes("T") ? v.start_time! : `${v.start_time!.replace(" ", "T")}Z`)).toISOString(),
+      durationSec: Math.round(v.duration ?? 0),   // seconds in the web API
       recording: !!v.is_live,
-      thumbnail: typeof v.thumbnail === "string" ? v.thumbnail : v.thumbnail?.src ?? "",
+      thumbnail: v.thumbnail?.src ?? "",
     }))
     .sort((a, b) => Date.parse(b.startTime) - Date.parse(a.startTime));
   return { channel, vods };
