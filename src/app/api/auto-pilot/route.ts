@@ -63,8 +63,9 @@ export async function POST(req: NextRequest) {
   } = body;
   const topClips = source === "top_clips";
 
-  if (platform !== "twitch") return NextResponse.json({ error: "Only Twitch is supported right now." }, { status: 400 });
-  if (!channel || !String(channel).trim()) return NextResponse.json({ error: "Enter a Twitch channel." }, { status: 400 });
+  if (platform !== "twitch" && platform !== "kick") return NextResponse.json({ error: "Pick Twitch or Kick." }, { status: 400 });
+  const isKick = platform === "kick";
+  if (!channel || !String(channel).trim()) return NextResponse.json({ error: `Enter a ${isKick ? "Kick" : "Twitch"} channel.` }, { status: 400 });
   if (!CADENCES.includes(cadence)) return NextResponse.json({ error: "Pick how often to run." }, { status: 400 });
 
   const times = validTimes(postTimes);
@@ -87,7 +88,7 @@ export async function POST(req: NextRequest) {
   const [created] = await db.insert(autoPilots).values({
     userId: session.userId,
     enabled: true,
-    platform: "twitch",
+    platform: isKick ? "kick" : "twitch",
     channel: String(channel).trim(),
     targetAccountId: resolved.targets[0].accountId,
     targets: JSON.stringify(resolved.targets),
@@ -98,7 +99,8 @@ export async function POST(req: NextRequest) {
     clipsPerRun: cappedRun,
     minConfidence: conf,
     autoPost: !!autoPost,
-    liveMode: liveMode === true && !topClips,
+    // Live mode follows Twitch's in-progress VOD — Twitch only.
+    liveMode: liveMode === true && !topClips && !isKick,
     source: topClips ? "top_clips" : "vods",
     clipWindow: Number(clipWindow) === 7 ? 7 : 1,
     template: await cleanPilotTemplate(session.userId, template),

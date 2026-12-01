@@ -1,6 +1,6 @@
 // Auto-Pilot engine — the recurring orchestrator that turns a creator + a
 // schedule into posted clips. It chains pieces that already exist:
-//   discover newest VOD (twitch-gql) → find best moments (twitch-highlights)
+//   discover newest VOD (twitch-gql / kick) → find best moments (twitch-/kick-highlights)
 //   → cut each moment (vod-extract) → render with the saved template
 //   (clip-render) → drop a post row (review draft or scheduled).
 //
@@ -20,7 +20,9 @@ import { parseTargets, fitCaption, VIDEO_PLATFORMS, MAX_TARGETS, clampOffset, ty
 import { getArchiveVods, getLiveStatus, getTopClips, parseTwitchLogin } from "./twitch-gql";
 import { scanTwitchVodHighlights } from "./twitch-highlights";
 import { lift } from "./chat-highlights";
-import { extractTwitchVodSection } from "./vod-extract";
+import { extractTwitchVodSection, extractKickVodSection, extractKickClip, type VodSection } from "./vod-extract";
+import { getKickVods, getKickTopClips, parseKickSlug, KickBlockedError } from "./kick";
+import { scanKickVodHighlights } from "./kick-highlights";
 import { renderClip, type RenderClipInput } from "./clip-render";
 import { resolveStyle } from "./style-store";
 import { buildStyledRender } from "./styled-render";
@@ -144,6 +146,19 @@ type PilotContext = {
   channelName: string;
 };
 
+/** Streaming platforms a pilot can watch. */
+export type PilotSource = "twitch" | "kick";
+
+function sourceOf(pilot: AutoPilot): PilotSource {
+  return pilot.platform === "kick" ? "kick" : "twitch";
+}
+/** "kick.com/xqc" / "twitch.tv/xqc" — the short channel link for credits. */
+function channelLink(pilot: Pick<AutoPilot, "platform" | "channel">): string {
+  return pilot.platform === "kick"
+    ? `kick.com/${parseKickSlug(pilot.channel)}`
+    : `twitch.tv/${parseTwitchLogin(pilot.channel)}`;
+}
+
 export type ClipJob = {
   vodId: string;
   vodTitle: string;
@@ -157,6 +172,9 @@ export type ClipJob = {
   // draft after a render fix) — skips the AI call instead of re-spending quota.
   presetAi?: ViralityResult;
   extraMeta?: Record<string, unknown>; // source-specific post metadata (e.g. the Twitch clip)
+  // A ready-made section instead of a VOD cut (Kick top clips are cut from
+  // the clip itself): moment.t is then relative to the section's start.
+  section?: { load: (peakOffset: number) => Promise<VodSection>; length: number };
 };
 
 export async function loadContext(pilot: AutoPilot, channelName: string): Promise<PilotContext> {
@@ -186,15 +204,21 @@ export async function loadContext(pilot: AutoPilot, channelName: string): Promis
 export async function produceClip(ctx: PilotContext, job: ClipJob): Promise<{ postId: number; url: string; ai: ViralityResult | null; autoPost: boolean }> {
   const { pilot, tmpl, style, targets, channelName } = ctx;
   const m = job.moment;
-  const start = Math.max(0, m.t - SECTION_PAD_BEFORE);
-  const section = await extractTwitchVodSection(job.vodId, start, SECTION_LENGTH, { peakOffset: m.t - start });
-  const title = `${channelName} — ${job.vodTitle}`.slice(0, 90);
+  const src = sourceOf(pilot);
+  const start = job.section ? 0 : Math.max(0, m.t - SECTION_PAD_BEFORE);
+  const secLen = job.section?.length ?? SECTION_LENGTH;
   const peakInSection = m.t - start;
+  const section = job.section
+    ? await job.section.load(peakInSection)
+    : src === "kick"
+      ? await extractKickVodSection(job.vodId, start, SECTION_LENGTH, { peakOffset: peakInSection })
+      : await extractTwitchVodSection(job.vodId, start, SECTION_LENGTH, { peakOffset: peakInSection });
+  const title = `${channelName} — ${job.vodTitle}`.slice(0, 90);
 
   // Silence-snapped in/out points (when detected) so the clip opens and
   // closes on a pause instead of mid-word; falls back to the full section.
   const baseStart = section.trimStart ?? 0;
-  const baseEnd = section.trimEnd ?? SECTION_LENGTH;
+  const baseEnd = section.trimEnd ?? secLen;
 
   // AI eye-check BEFORE the render (frames + audio of the raw section): it
   // gates auto-posting, and plans the cut — where the hook starts (dead setup
@@ -205,7 +229,7 @@ export async function produceClip(ctx: PilotContext, job: ClipJob): Promise<{ po
   if (!ai && viralityAvailable()) {
     ai = await scoreClipVirality({
       videoUrl: section.videoUrl,
-      clip: { title, platform: "twitch", duration: baseEnd - baseStart, streamer: channelName },
+      clip: { title, platform: src, duration: baseEnd - baseStart, streamer: channelName },
       trimStart: baseStart,
       trimEnd: baseEnd,
       includeAudio: true,
@@ -289,7 +313,7 @@ export async function produceClip(ctx: PilotContext, job: ClipJob): Promise<{ po
   if (style) {
     const r = await buildStyledRender({
       videoUrl: section.videoUrl,
-      clip: { title, platform: "twitch", duration: SECTION_LENGTH, streamer: channelName },
+      clip: { title, platform: src, duration: secLen, streamer: channelName },
       trimStart: clipStart, trimEnd: clipEnd, style,
     });
     styled = r.fields;
@@ -370,7 +394,7 @@ export async function produceClip(ctx: PilotContext, job: ClipJob): Promise<{ po
     srcW: section.width,
     srcH: section.height,
     fps: 30,
-    duration: SECTION_LENGTH,
+    duration: secLen,
     trimStart: finalStart,
     trimEnd: finalEnd,
     title,
@@ -383,7 +407,8 @@ export async function produceClip(ctx: PilotContext, job: ClipJob): Promise<{ po
   // Post title: the AI's title for THIS moment; the stream title (the same
   // for every clip of a broadcast, and full of 🔴 spam) is only a fallback.
   const postTitle = (ai?.plan?.title || title).slice(0, 100);
-  const credit = `🎥 ${channelName} on Twitch — twitch.tv/${parseTwitchLogin(pilot.channel)}`;
+  const link = channelLink(pilot);
+  const credit = `🎥 ${channelName} on ${src === "kick" ? "Kick" : "Twitch"} — ${link}`;
   // Description: the title plus a credit line back to the streamer —
   // clip channels that credit the source get far fewer claims/strikes.
   // "AI post caption": the AI's description + hashtags replace the title line.
@@ -410,7 +435,7 @@ export async function produceClip(ctx: PilotContext, job: ClipJob): Promise<{ po
     moment: m.t,
     isShort: true,
     videoTitle: postTitle,
-    tags: [channelName, "twitch", "streamer clips"],
+    tags: [channelName, src, "streamer clips"],
     streamTitle: job.vodTitle,
   };
   const release = new Date(autoPost ? job.releaseAt : Date.now()).getTime();
@@ -422,7 +447,7 @@ export async function produceClip(ctx: PilotContext, job: ClipJob): Promise<{ po
     const platform = account?.platform ?? "youtube";
     // X has a tight limit: keep the title + credit rather than a cut-off AI paragraph.
     const content = platform === "twitter"
-      ? fitCaption(`${postTitle}\n\n🎥 twitch.tv/${parseTwitchLogin(pilot.channel)}`, platform)
+      ? fitCaption(`${postTitle}\n\n🎥 ${link}`, platform)
       : fitCaption(fullContent, platform);
     return {
       accountId: account?.id ?? null,
@@ -457,6 +482,11 @@ export type RunOpts = { deadline?: number };
 const outOfTime = (opts: RunOpts) => opts.deadline != null && Date.now() > opts.deadline;
 
 export async function runOneAutoPilot(pilot: AutoPilot, opts: RunOpts = {}): Promise<RunResult> {
+  if (pilot.platform === "kick") {
+    // Live mode is Twitch-only (it follows Twitch's live-recording VOD); a
+    // Kick pilot clips each finished stream, or the channel's top clips.
+    return pilot.source === "top_clips" ? runKickTopClipsPass(pilot, opts) : runKickScheduledPass(pilot, opts);
+  }
   if (pilot.platform !== "twitch") {
     return { pilotId: pilot.id, produced: 0, skipped: `platform ${pilot.platform} not supported yet` };
   }
@@ -478,7 +508,8 @@ const TOP_CLIP_OVERLAP_SEC = 45;     // two clips this close in one VOD = the sa
 
 async function usedMoments(pilotId: number): Promise<{ clipIds: Set<string>; moments: { vodId: string; t: number }[] }> {
   const res = await client.execute({
-    sql: `SELECT json_extract(metadata, '$.twitchClipId') AS cid, json_extract(metadata, '$.vodId') AS vod,
+    sql: `SELECT COALESCE(json_extract(metadata, '$.twitchClipId'), json_extract(metadata, '$.kickClipId')) AS cid,
+                 json_extract(metadata, '$.vodId') AS vod,
                  json_extract(metadata, '$.moment') AS t
             FROM posts WHERE json_extract(metadata, '$.autoPilotId') = ?`,
     args: [pilotId],
@@ -704,6 +735,173 @@ async function runScheduledPass(pilot: AutoPilot, opts: RunOpts): Promise<RunRes
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
     console.error(`[auto-pilot] pilot ${pilot.id} run error:`, message);
+    await markRun(pilot, now, pilot.lastVodId ?? null, message).catch(() => {});
+    return { ...result, error: message };
+  }
+}
+
+// ── Kick: newest finished stream ─────────────────────────────────────────────
+//
+// Same idea as the Twitch scheduled pass: Kick's chat replay (sampled in ~5s
+// windows) + the VOD's audio find the moments; each is cut from the VOD and
+// edited with the template. Kick sits behind Cloudflare, so a block means
+// "retry next run" — it never marks the stream as done.
+async function runKickScheduledPass(pilot: AutoPilot, opts: RunOpts): Promise<RunResult> {
+  const now = new Date();
+  const result: RunResult = { pilotId: pilot.id, produced: 0 };
+  try {
+    const gate = await quotaGate(pilot);
+    if (!gate.ok) {
+      await markRun(pilot, now, pilot.lastVodId ?? null, gate.error);
+      return { ...result, skipped: gate.skipped };
+    }
+    const slug = parseKickSlug(pilot.channel);
+    const data = await getKickVods(slug);
+    if (!data) {
+      await markRun(pilot, now, pilot.lastVodId ?? null, `No Kick channel called "${slug}".`);
+      return { ...result, skipped: "channel not found" };
+    }
+    if (data.vods.length === 0) {
+      await markRun(pilot, now, pilot.lastVodId ?? null, `No VODs found for "${slug}" — their VODs may be off.`);
+      return { ...result, skipped: "no vods" };
+    }
+    // A stream that's still live isn't finished: wait for it to end.
+    const finished = data.vods.filter((v) => !v.recording && v.durationSec >= 300);
+    const lastRunAt = pilot.lastRunAt ? Date.parse(pilot.lastRunAt) : 0;
+    const fresh = finished.find((v) => v.uuid !== pilot.lastVodId && Date.parse(v.startTime) > lastRunAt)
+      // First-ever run: take the newest finished VOD so the pilot does something now.
+      ?? (lastRunAt === 0 ? finished[0] : undefined);
+    if (!fresh) {
+      const stillLive = data.vods.some((v) => v.recording) || data.channel.live;
+      await markRun(pilot, now, pilot.lastVodId ?? null, null);
+      return { ...result, skipped: stillLive ? "stream still live — waiting for it to end" : "no new vod" };
+    }
+
+    const planCap = cappedClipsPerRun(gate.plan, pilot.clipsPerRun ?? 3);
+    const want = Math.min(planCap, gate.remaining, MAX_CLIPS_PER_INVOCATION);
+    const scan = await scanKickVodHighlights({
+      channelId: data.channel.id, startTime: fresh.startTime, durationSec: fresh.durationSec,
+      count: want, vodRef: fresh.uuid,
+    });
+    if (!scan.ok) {
+      // Cloudflare / chat-replay trouble is transient: retry this stream next run.
+      const transient = scan.status === 502;
+      await markRun(
+        pilot, now, transient ? pilot.lastVodId ?? null : fresh.uuid, `Highlight scan failed: ${scan.error}`,
+        transient ? { keepLastRun: true } : {},
+      );
+      return { ...result, vodId: fresh.uuid, skipped: scan.error };
+    }
+    const moments = scan.moments.slice(0, want);
+    if (moments.length === 0) {
+      await markRun(pilot, now, fresh.uuid, "No highlights detected in this VOD.");
+      return { ...result, vodId: fresh.uuid, skipped: "no highlights" };
+    }
+
+    const maxScore = Math.max(...moments.map((m) => m.score), 1);
+    const ctx = await loadContext(pilot, data.channel.displayName);
+    const slots = slotsForClips(now, moments.length, parseJsonArray<string>(pilot.postTimes, ["12:00"]), pilot.timezone ?? "UTC");
+    let produced = 0;
+    for (let i = 0; i < moments.length; i++) {
+      if (outOfTime(opts)) break;
+      const m = moments[i];
+      const momentLift = lift(m.msgsPer5, scan.baselineMsgsPer5);
+      try {
+        await produceClip(ctx, {
+          vodId: fresh.uuid, vodTitle: fresh.title, moment: m,
+          confidence: Math.round((m.score / maxScore) * 100),
+          momentLift,
+          standsOut: (m.msgsPer5 > 0 && momentLift >= MIN_AUTOPOST_LIFT) || !!m.clipRequested,
+          releaseAt: slots[i],
+        });
+        produced++;
+      } catch (err) {
+        console.error(`[auto-pilot] pilot ${pilot.id} kick clip ${i} failed:`, err);
+      }
+    }
+    if (produced === 0) {
+      await markRun(pilot, now, pilot.lastVodId ?? null, "All clips failed to render — will retry this stream next run.", { keepLastRun: true });
+    } else {
+      await markRun(pilot, now, fresh.uuid, null);
+    }
+    return { ...result, produced, vodId: fresh.uuid };
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    console.error(`[auto-pilot] pilot ${pilot.id} kick run error:`, message);
+    await markRun(pilot, now, pilot.lastVodId ?? null, message, err instanceof KickBlockedError ? { keepLastRun: true } : {}).catch(() => {});
+    return { ...result, error: message };
+  }
+}
+
+// ── Kick top clips: the channel's most-viewed clips of the last 24h / 7d ────
+//
+// Kick clips don't say where they sit in the VOD, so each clip is cut from
+// its own playlist (≤ 90s) and edited with the template like any moment.
+async function runKickTopClipsPass(pilot: AutoPilot, opts: RunOpts): Promise<RunResult> {
+  const now = new Date();
+  const result: RunResult = { pilotId: pilot.id, produced: 0 };
+  try {
+    const gate = await quotaGate(pilot);
+    if (!gate.ok) {
+      await markRun(pilot, now, pilot.lastVodId ?? null, gate.error);
+      return { ...result, skipped: gate.skipped };
+    }
+    const slug = parseKickSlug(pilot.channel);
+    const windowDays = pilot.clipWindow === 7 ? 7 : 1;
+    const data = await getKickTopClips(slug, windowDays, TOP_CLIPS_FETCH);
+    if (!data) {
+      await markRun(pilot, now, pilot.lastVodId ?? null, `No Kick channel called "${slug}".`);
+      return { ...result, skipped: "channel not found" };
+    }
+    const since = now.getTime() - windowDays * 86_400_000;
+    const used = await usedMoments(pilot.id);
+    const fresh = data.clips
+      .filter((c) => Date.parse(c.created_at) >= since && c.duration >= 5 && !used.clipIds.has(c.id))
+      .sort((a, b) => b.view_count - a.view_count);
+    if (fresh.length === 0) {
+      await markRun(pilot, now, pilot.lastVodId ?? null, null);
+      return { ...result, skipped: `no new clips in the last ${windowDays === 1 ? "24 hours" : "7 days"}` };
+    }
+
+    const planCap = cappedClipsPerRun(gate.plan, pilot.clipsPerRun ?? 3);
+    const picks = fresh.slice(0, Math.min(planCap, gate.remaining, MAX_CLIPS_PER_INVOCATION));
+    const ctx = await loadContext(pilot, data.channel.displayName);
+    const topViews = Math.max(1, picks[0].view_count);
+    const slots = slotsForClips(now, picks.length, parseJsonArray<string>(pilot.postTimes, ["12:00"]), pilot.timezone ?? "UTC");
+    let produced = 0;
+    for (let i = 0; i < picks.length; i++) {
+      if (outOfTime(opts)) break;
+      const clip = picks[i];
+      const length = Math.min(clip.duration, 90);
+      try {
+        await produceClip(ctx, {
+          vodId: clip.livestreamId ?? `clip:${clip.id}`, vodTitle: clip.title,
+          // Clippers stop recording just after the moment — the peak sits late in the clip.
+          moment: { t: Math.round(length * 0.7), msgsPer5: 0 },
+          confidence: Math.round((clip.view_count / topViews) * 100),
+          momentLift: NaN,
+          standsOut: true,   // viewers clipped it — a direct human vote
+          releaseAt: slots[i],
+          section: {
+            length,
+            load: (peakOffset) => extractKickClip(
+              clip.videoUrl, length,
+              { id: clip.id, title: clip.title, streamer: data.channel.displayName, pageUrl: clip.url },
+              { peakOffset },
+            ),
+          },
+          extraMeta: { kickClipId: clip.id, kickClipUrl: clip.url, kickClipViews: clip.view_count, clippedBy: clip.creator_name },
+        });
+        produced++;
+      } catch (err) {
+        console.error(`[auto-pilot] pilot ${pilot.id} kick top clip ${clip.id} failed:`, err);
+      }
+    }
+    await markRun(pilot, now, pilot.lastVodId ?? null, produced === 0 ? "All clips failed to render — will retry next run." : null);
+    return { ...result, produced };
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    console.error(`[auto-pilot] pilot ${pilot.id} kick top-clips error:`, message);
     await markRun(pilot, now, pilot.lastVodId ?? null, message).catch(() => {});
     return { ...result, error: message };
   }

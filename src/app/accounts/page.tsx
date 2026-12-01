@@ -29,7 +29,8 @@ const PLATFORMS: PlatformDef[] = [
   { id: "youtube", name: "YouTube", authUrl: "/api/auth/youtube" },
   { id: "instagram", name: "Instagram", authUrl: "/api/auth/instagram" },
   { id: "twitter", name: "X (Twitter)", authUrl: "/api/auth/twitter", comingSoon: true },
-  { id: "tiktok", name: "TikTok", authUrl: "/api/auth/tiktok" },
+  // Waiting on TikTok's app review — flip back once the Content Posting API is approved.
+  { id: "tiktok", name: "TikTok", authUrl: "/api/auth/tiktok", comingSoon: true },
 ];
 
 // ── Helpers ──────────────────────────────────────────────────────────────────

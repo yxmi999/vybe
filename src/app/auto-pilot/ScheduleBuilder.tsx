@@ -140,8 +140,14 @@ function Range({ label, value, min, max, step = 1, onChange, format }: {
   );
 }
 
-// Debounced Twitch channel lookup for the Source step + preview backdrop.
-function useChannel(login: string) {
+type StreamSite = "twitch" | "kick";
+const SITE: Record<StreamSite, { name: string; placeholder: string }> = {
+  twitch: { name: "Twitch", placeholder: "xqc, or a twitch.tv link" },
+  kick: { name: "Kick", placeholder: "xqc, or a kick.com link" },
+};
+
+// Debounced Twitch/Kick channel lookup for the Source step + preview backdrop.
+function useChannel(login: string, site: StreamSite) {
   const [info, setInfo] = useState<ChannelInfo | null>(null);
   const [state, setState] = useState<"idle" | "loading" | "ok" | "error">("idle");
   const [error, setError] = useState("");
@@ -151,17 +157,17 @@ function useChannel(login: string) {
     let alive = true;
     const t = setTimeout(() => {
       setState("loading");
-      fetch(`/api/auto-pilot/channel?login=${encodeURIComponent(q)}`)
+      fetch(`/api/auto-pilot/channel?platform=${site}&login=${encodeURIComponent(q)}`)
         .then(async (r) => ({ ok: r.ok, d: await r.json().catch(() => ({})) }))
         .then(({ ok, d }) => {
           if (!alive) return;
           if (ok) { setInfo(d as ChannelInfo); setState("ok"); setError(""); }
           else { setInfo(null); setState("error"); setError(d.error ?? "Channel not found"); }
         })
-        .catch(() => { if (alive) { setState("error"); setError("Couldn't reach Twitch"); } });
+        .catch(() => { if (alive) { setState("error"); setError(`Couldn't reach ${SITE[site].name}`); } });
     }, 550);
     return () => { alive = false; clearTimeout(t); };
-  }, [login]);
+  }, [login, site]);
   const active = login.trim().length >= 2;
   return { info: active ? info : null, state: active ? state : "idle", error };
 }
@@ -305,9 +311,11 @@ export default function ScheduleBuilder({ videoAccounts, campaigns, maxClipsPerR
   const [tpl] = useState<PilotTemplate>(() => parsePilotTemplate(editPilot?.template));
 
   // 1 · Source
+  const [site, setSite] = useState<StreamSite>(editPilot?.platform === "kick" ? "kick" : "twitch");
   const [channel, setChannel] = useState(editPilot?.channel ?? "");
   const [clipsPerRun, setClipsPerRun] = useState(editPilot?.clipsPerRun ?? Math.min(3, maxClipsPerRun));
-  const ch = useChannel(channel);
+  const ch = useChannel(channel, site);
+  const siteName = SITE[site].name;
   const watermark = useWatermark();
   // Frame to preview / frame the split on: one of their recent streams.
   const frames = (ch.info?.vods ?? []).slice(0, 4).map((v) => v.thumbnail).filter(Boolean);
@@ -315,10 +323,11 @@ export default function ScheduleBuilder({ videoAccounts, campaigns, maxClipsPerR
   const thumb = frames[frameIdx] ?? frames[0] ?? "";
 
   // 2 · Schedule — what to clip: new streams (after they end), live, or the
-  // channel's most-viewed Twitch clips of the last 24h / 7 days.
+  // channel's most-viewed clips of the last 24h / 7 days. Live is Twitch-only.
   type Mode = "vods" | "live" | "top_clips";
-  const [mode, setMode] = useState<Mode>(
+  const [modeRaw, setMode] = useState<Mode>(
     editPilot?.source === "top_clips" ? "top_clips" : editPilot?.liveMode ? "live" : "vods");
+  const mode: Mode = site === "kick" && modeRaw === "live" ? "vods" : modeRaw;
   const liveMode = mode === "live";
   const [clipWindow, setClipWindow] = useState<1 | 7>(editPilot?.clipWindow === 7 ? 7 : 1);
   const [cadence, setCadence] = useState<"daily" | "weekly" | "specific_days">((editPilot?.cadence as "daily") ?? "daily");
@@ -416,7 +425,7 @@ export default function ScheduleBuilder({ videoAccounts, campaigns, maxClipsPerR
 
   async function submit() {
     setError("");
-    if (!channel.trim()) return fail(1, "Enter the Twitch channel to watch.");
+    if (!channel.trim()) return fail(1, `Enter the ${siteName} channel to watch.`);
     if (!liveMode && cadence !== "daily" && days.length === 0) return fail(2, "Pick at least one day.");
     if (liveTargets.length === 0) return fail(5, "Pick at least one account to post clips to.");
     if (autoPost && !ack) return fail(5, "Please confirm the auto-post notice.");
@@ -440,7 +449,7 @@ export default function ScheduleBuilder({ videoAccounts, campaigns, maxClipsPerR
     if (styleRef) template.styleRef = styleRef;
     if (campaignId) template.campaignId = campaignId;
     const payload = {
-      platform: "twitch", channel: channel.trim(), targets: liveTargets, targetAccountId: liveTargets[0].accountId,
+      platform: site, channel: channel.trim(), targets: liveTargets, targetAccountId: liveTargets[0].accountId,
       cadence, days, postTimes, clipsPerRun, autoPost, minConfidence: autoPost ? minConfidence : 0, template, liveMode,
       source: mode === "top_clips" ? "top_clips" : "vods", clipWindow,
       // Post times are the user's local clock; the server converts from this zone.
@@ -460,8 +469,8 @@ export default function ScheduleBuilder({ videoAccounts, campaigns, maxClipsPerR
     parts.filter(Boolean).map((p, i) => <span key={i}>{i > 0 && dot}{p}</span>);
   const summaries = {
     1: channel.trim()
-      ? join([ch.info?.displayName ?? channel.trim(), `${clipsPerRun} clip${clipsPerRun === 1 ? "" : "s"} per ${mode === "top_clips" ? "run" : "stream"}`])
-      : "Pick a Twitch channel",
+      ? join([`${ch.info?.displayName ?? channel.trim()} on ${siteName}`, `${clipsPerRun} clip${clipsPerRun === 1 ? "" : "s"} per ${mode === "top_clips" ? "run" : "stream"}`])
+      : "Pick a Twitch or Kick channel",
     2: join([
       mode === "live" ? "Live mode — clips while they stream" : mode === "top_clips" ? `Best clips · last ${clipWindow === 1 ? "24h" : "7 days"}` : "After each stream",
       !liveMode && scheduleText(cadence, days, postTimes),
@@ -508,13 +517,24 @@ export default function ScheduleBuilder({ videoAccounts, campaigns, maxClipsPerR
       <div className="grid lg:grid-cols-[minmax(0,1fr)_320px] gap-5 items-start">
         <div className="space-y-4 min-w-0">
           {/* 1 · Source */}
-          <Step n={1} {...stepProps(1)} summary={summaries[1]} icon={Tv} title="Who to clip" hint="Vybe watches this Twitch channel for new streams." done={ch.state === "ok"}>
+          <Step n={1} {...stepProps(1)} summary={summaries[1]} icon={Tv} title="Who to clip" hint={`Vybe watches this ${siteName} channel for new streams.`} done={ch.state === "ok"}>
             <div>
-              <Label>Twitch channel</Label>
+              <Label>Platform</Label>
+              <div className="grid grid-cols-2 gap-1.5" role="radiogroup" aria-label="Streaming platform">
+                {(["twitch", "kick"] as const).map((s) => (
+                  <button key={s} type="button" role="radio" aria-checked={site === s} onClick={() => setSite(s)}
+                    className={cn(chip(site === s), "py-2 flex items-center justify-center gap-2")}>
+                    <BrandIcon platform={s} size={14} /> {SITE[s].name}
+                  </button>
+                ))}
+              </div>
+            </div>
+            <div>
+              <Label>{siteName} channel</Label>
               <div className="relative">
                 <Tv size={14} className="absolute left-3 top-1/2 -translate-y-1/2 text-white/25" />
-                <input value={channel} onChange={(e) => setChannel(e.target.value)} placeholder="xqc, or a twitch.tv link"
-                  className={inputCls + " pl-8 pr-8"} aria-label="Twitch channel" />
+                <input value={channel} onChange={(e) => setChannel(e.target.value)} placeholder={SITE[site].placeholder}
+                  className={inputCls + " pl-8 pr-8"} aria-label={`${siteName} channel`} />
                 {ch.state === "loading" && <Loader2 size={14} className="absolute right-3 top-1/2 -translate-y-1/2 animate-spin text-white/30" />}
               </div>
               {ch.state === "ok" && ch.info && (
@@ -546,18 +566,21 @@ export default function ScheduleBuilder({ videoAccounts, campaigns, maxClipsPerR
             <div className="grid sm:grid-cols-3 gap-2" role="radiogroup" aria-label="Clipping mode">
               {([
                 ["vods", CalendarClock, "After the stream", "Finds chat spikes in each finished stream.", "text-violet-300"],
-                ["top_clips", Trophy, "Best clips", "Their most-viewed Twitch clips of the last 24h or 7 days.", "text-amber-300"],
-                ["live", Radio, "Live mode", "Clips while they're live, ~10–25 min after each moment.", "text-red-400"],
-              ] as const).map(([v, Icon, title, desc, tone]) => (
-                <button key={v} type="button" role="radio" aria-checked={mode === v} onClick={() => setMode(v)}
-                  className={cn("rounded-xl border p-3 text-left transition-colors",
-                    mode === v ? "border-violet-500/50 bg-violet-600/10" : "border-white/[0.07] hover:border-white/[0.15]")}>
-                  <span className="flex items-center gap-2 text-[13px] font-semibold text-white/85">
-                    <Icon size={14} className={tone} /> {title}
-                  </span>
-                  <span className="block text-[11px] text-white/35 mt-0.5">{desc}</span>
-                </button>
-              ))}
+                ["top_clips", Trophy, "Best clips", `Their most-viewed ${siteName} clips of the last 24h or 7 days.`, "text-amber-300"],
+                ["live", Radio, "Live mode", site === "kick" ? "Twitch only for now." : "Clips while they're live, ~10–25 min after each moment.", "text-red-400"],
+              ] as const).map(([v, Icon, title, desc, tone]) => {
+                const off = v === "live" && site === "kick";
+                return (
+                  <button key={v} type="button" role="radio" aria-checked={mode === v} disabled={off} onClick={() => setMode(v)}
+                    className={cn("rounded-xl border p-3 text-left transition-colors disabled:opacity-40 disabled:cursor-not-allowed",
+                      mode === v ? "border-violet-500/50 bg-violet-600/10" : "border-white/[0.07] hover:border-white/[0.15]")}>
+                    <span className="flex items-center gap-2 text-[13px] font-semibold text-white/85">
+                      <Icon size={14} className={tone} /> {title}
+                    </span>
+                    <span className="block text-[11px] text-white/35 mt-0.5">{desc}</span>
+                  </button>
+                );
+              })}
             </div>
             {mode === "top_clips" && (
               <div className="rounded-xl border border-amber-500/15 bg-amber-500/[0.03] p-3 space-y-2.5">
@@ -569,10 +592,12 @@ export default function ScheduleBuilder({ videoAccounts, campaigns, maxClipsPerR
                 </div>
                 <p className="text-[11px] text-white/45 leading-relaxed">
                   Each run takes the <span className="text-white/70 font-medium">{clipsPerRun}</span> most-viewed clip{clipsPerRun === 1 ? "" : "s"} viewers made
-                  in the {clipWindow === 1 ? "last 24 hours" : "last 7 days"}, re-cuts each from the stream with room for a proper hook and payoff,
+                  in the {clipWindow === 1 ? "last 24 hours" : "last 7 days"}, {site === "kick"
+                    ? "trims it to the hook and payoff"
+                    : "re-cuts each from the stream with room for a proper hook and payoff"},
                   then edits it in your look. A clip or moment is never used twice.
                 </p>
-                <p className="text-[11px] text-white/30">Needs the streamer&apos;s VODs to be public — clips are re-cut from the VOD in full quality.</p>
+                {site === "twitch" && <p className="text-[11px] text-white/30">Needs the streamer&apos;s VODs to be public — clips are re-cut from the VOD in full quality.</p>}
               </div>
             )}
             {liveMode ? (

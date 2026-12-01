@@ -405,6 +405,39 @@ export async function extractKickVodSection(uuid: string, startSec: number, durS
   };
 }
 
+/**
+ * A Kick clip itself (its own HLS playlist), for Auto-Pilot's "top clips"
+ * mode — Kick clips don't say where they sit in the VOD, so the clip is the
+ * section. `peakOffset` snaps the ends to silence like a VOD cut.
+ */
+export async function extractKickClip(
+  masterUrl: string, durSec: number, meta: { id: string; title: string; streamer: string; pageUrl: string },
+  opts: ExtractOpts = {},
+): Promise<VodSection> {
+  const variant = await pickHlsVariant(masterUrl);
+  const base = `vybe-${Date.now()}-kclip-${meta.id.slice(-8)}`;
+  const tmpPath = path.join(os.tmpdir(), `${base}.mp4`);
+  await cutHlsToFile(variant.uri, 0, durSec, tmpPath);
+  const { trimStart, trimEnd } = await snapSilenceTrim(tmpPath, durSec, opts);
+  const storedUrl = await storeTempFile(tmpPath, `${base}.mp4`, "video/mp4");
+  const { unlink } = await import("fs/promises");
+  await unlink(tmpPath).catch(() => {});
+  return {
+    platform: "kick",
+    title: meta.title,
+    duration: durSec,
+    thumbnailUrl: "",
+    videoUrl: storedUrl,
+    streamer: meta.streamer,
+    clipPageUrl: meta.pageUrl,
+    alreadySaved: true,
+    width: variant.width,
+    height: variant.height,
+    trimStart,
+    trimEnd,
+  };
+}
+
 // ─── YouTube ──────────────────────────────────────────────────────────────────
 // yt-dlp's --download-sections seeks into the stream and pulls only the window,
 // so we never download a multi-hour video to clip 60s out of it.

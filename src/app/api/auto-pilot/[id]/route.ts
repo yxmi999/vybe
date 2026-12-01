@@ -46,7 +46,21 @@ export async function PATCH(req: NextRequest, { params }: { params: Promise<{ id
     if (body.source === "top_clips" && pilot.liveMode) patch.liveMode = false;
   }
   if (body.clipWindow != null) patch.clipWindow = Number(body.clipWindow) === 7 ? 7 : 1;
-  if (typeof body.channel === "string" && body.channel.trim()) patch.channel = body.channel.trim();
+  const newChannel = typeof body.channel === "string" && body.channel.trim() ? body.channel.trim() : null;
+  const newPlatform = body.platform === "twitch" || body.platform === "kick" ? body.platform : null;
+  if (newChannel) patch.channel = newChannel;
+  if (newPlatform && newPlatform !== pilot.platform) patch.platform = newPlatform;
+  // A different creator (or the same name on another site) is a fresh start:
+  // forget the last stream so the next run clips their newest one.
+  if ((newChannel && newChannel !== pilot.channel) || patch.platform) {
+    patch.lastVodId = null; patch.lastRunAt = null;
+    patch.liveVodId = null; patch.liveOffset = 0; patch.liveClips = 0;
+    patch.liveBaseline = null; patch.liveSamples = 0; patch.liveState = null;
+    patch.liveScoreRef = null; patch.liveWindows = 0;
+    patch.nextRunAt = new Date(Date.now() + 60_000).toISOString();
+  }
+  // Live mode follows Twitch's in-progress VOD — never on for Kick.
+  if ((patch.platform ?? pilot.platform) === "kick" && (patch.liveMode ?? pilot.liveMode)) patch.liveMode = false;
   if (body.minConfidence != null) patch.minConfidence = Math.max(0, Math.min(100, Number(body.minConfidence) || 0));
   if (body.clipsPerRun != null) {
     const plan = await getUserPlan(session.userId);

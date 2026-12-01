@@ -35,19 +35,20 @@ function localDatetimeValue(d: Date): string {
 
 // Channel avatar/name for a schedule card (one lookup per channel, cached).
 const channelCache = new Map<string, Promise<{ displayName: string; avatar: string } | null>>();
-function useChannelBadge(login: string) {
+function useChannelBadge(login: string, platform: string) {
   const [info, setInfo] = useState<{ displayName: string; avatar: string } | null>(null);
   useEffect(() => {
     let alive = true;
-    let p = channelCache.get(login);
+    const key = `${platform}:${login}`;
+    let p = channelCache.get(key);
     if (!p) {
-      p = fetch(`/api/auto-pilot/channel?login=${encodeURIComponent(login)}`)
+      p = fetch(`/api/auto-pilot/channel?platform=${platform}&login=${encodeURIComponent(login)}`)
         .then((r) => (r.ok ? r.json() : null)).catch(() => null);
-      channelCache.set(login, p);
+      channelCache.set(key, p);
     }
     p.then((d) => { if (alive && d) setInfo({ displayName: d.displayName, avatar: d.avatar }); });
     return () => { alive = false; };
-  }, [login]);
+  }, [login, platform]);
   return info;
 }
 
@@ -270,7 +271,7 @@ function Stars() {
 
 function EmptyState({ onStart }: { onStart: () => void }) {
   const steps = [
-    { icon: Tv, title: "Pick a creator", desc: "Any Twitch channel. Vybe checks for new streams on your schedule." },
+    { icon: Tv, title: "Pick a creator", desc: "Any Twitch or Kick channel. Vybe checks for new streams on your schedule." },
     { icon: Wand2, title: "Choose the look", desc: "Copy a style, split facecam + gameplay, animated subtitles." },
     { icon: Send, title: "Clips land for you", desc: "Review in one tap, or auto-post to YouTube, Instagram, TikTok & X." },
   ];
@@ -307,7 +308,7 @@ function PilotCard({ pilot, busy, campaigns, accounts, onRun, onToggle, onDelete
   pilot: Pilot; busy: string | null; campaigns: CampaignOption[]; accounts: Account[];
   onRun: () => void; onToggle: () => void; onDelete: () => void; onEdit: () => void; onReview: () => void;
 }) {
-  const ch = useChannelBadge(pilot.channel);
+  const ch = useChannelBadge(pilot.channel, pilot.platform);
   const days = parseJson<number[]>(pilot.days, []);
   const times = parseJson<string[]>(pilot.postTimes, []);
   const tpl = parsePilotTemplate(pilot.template);
@@ -340,6 +341,10 @@ function PilotCard({ pilot, busy, campaigns, accounts, onRun, onToggle, onDelete
             : <span className="w-11 h-11 rounded-full bg-violet-600/15 border border-violet-500/20 flex items-center justify-center"><Tv size={16} className="text-violet-300" /></span>}
           <span className={cn("absolute -bottom-0.5 -right-0.5 w-3.5 h-3.5 rounded-full border-2 border-d0f",
             pilot.enabled ? "bg-emerald-400" : "bg-white/25")} aria-hidden="true" />
+          <span className="absolute -top-1 -left-1 flex items-center justify-center w-5 h-5 rounded-full bg-d0f border border-white/10"
+            title={pilot.platform === "kick" ? "Kick" : "Twitch"}>
+            <BrandIcon platform={pilot.platform === "kick" ? "kick" : "twitch"} size={10} />
+          </span>
         </div>
         <div className="min-w-0 flex-1">
           <div className="flex items-center gap-2">
