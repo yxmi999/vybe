@@ -1,5 +1,5 @@
 "use client";
-import { useState, useEffect } from "react";
+import { useState, useEffect, useRef } from "react";
 import { BrandIcon } from "@/components/BrandIcon";
 import PageHeader from "@/components/PageHeader";
 import {
@@ -191,9 +191,17 @@ export default function AutoClipperPage() {
     resetResults();
   }
 
-  async function generate(e?: React.FormEvent) {
+  // Bumped on every search so a slow, superseded response (e.g. the user
+  // clicked another period mid-request) can't overwrite the newer results.
+  const searchSeq = useRef(0);
+
+  async function generate(e?: React.FormEvent, opts?: { days?: number; limit?: number }) {
     e?.preventDefault();
-    if (!channel.trim() || loading) return;
+    if (!channel.trim()) return;
+    if (loading && !opts) return;
+    const seq = ++searchSeq.current;
+    const useDays = opts?.days ?? days;
+    const useLimit = opts?.limit ?? limit;
     setLoading(true); resetResults();
     try {
       if (vodMode) {
@@ -203,6 +211,7 @@ export default function AutoClipperPage() {
           body: JSON.stringify({ channel: channel.trim() }),
         });
         const data = await parseJsonResponse(res);
+        if (seq !== searchSeq.current) return;
         if (!res.ok) throw new Error(data.error ?? "Failed to load streams");
         setInfo(data.channel);
         setVods(data.vods ?? []);
@@ -210,19 +219,34 @@ export default function AutoClipperPage() {
         const res = await fetch(`/api/auto-clipper/${platform}-top`, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ channel: channel.trim(), days, limit }),
+          body: JSON.stringify({ channel: channel.trim(), days: useDays, limit: useLimit }),
         });
         const data = await parseJsonResponse(res);
+        if (seq !== searchSeq.current) return;
         if (!res.ok) throw new Error(data.error ?? "Failed to load clips");
         setInfo(data.channel);
         setClips(data.clips ?? []);
       }
       setSearched(true);
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Something went wrong");
+      if (seq === searchSeq.current) setError(err instanceof Error ? err.message : "Something went wrong");
     } finally {
-      setLoading(false);
+      if (seq === searchSeq.current) setLoading(false);
     }
+  }
+
+  // Changing the period / count after a top-clips search re-runs it straight
+  // away instead of waiting for another "Find clips" click.
+  const hasTopResults = !vodMode && (searched || loading) && !!channel.trim();
+  function pickDays(d: number) {
+    if (d === days) return;
+    setDays(d);
+    if (hasTopResults) generate(undefined, { days: d });
+  }
+  function pickLimit(n: number) {
+    if (n === limit) return;
+    setLimit(n);
+    if (hasTopResults) generate(undefined, { limit: n });
   }
 
   async function scanVod(v: Vod) {
@@ -452,7 +476,7 @@ export default function AutoClipperPage() {
                 <p className="text-[10px] uppercase tracking-wider text-white/35 font-semibold mb-1.5">Period</p>
                 <div className="flex rounded-lg overflow-hidden border border-white/[0.08]">
                   {(PERIODS[platform] ?? PERIODS.twitch).map((p) => (
-                    <button key={p.days} type="button" onClick={() => setDays(p.days)}
+                    <button key={p.days} type="button" onClick={() => pickDays(p.days)}
                       className={`px-3 py-1.5 text-[11px] font-medium transition-colors ${
                         days === p.days ? "bg-violet-600/25 text-violet-200" : "text-white/35 hover:text-white/60"
                       }`}>
@@ -467,7 +491,7 @@ export default function AutoClipperPage() {
               <p className="text-[10px] uppercase tracking-wider text-white/35 font-semibold mb-1.5">How many</p>
               <div className="flex rounded-lg overflow-hidden border border-white/[0.08]">
                 {COUNTS.map((c) => (
-                  <button key={c} type="button" onClick={() => setLimit(c)}
+                  <button key={c} type="button" onClick={() => (vodMode ? setLimit(c) : pickLimit(c))}
                     className={`px-3 py-1.5 text-[11px] font-medium tabular-nums transition-colors ${
                       limit === c ? "bg-violet-600/25 text-violet-200" : "text-white/35 hover:text-white/60"
                     }`}>

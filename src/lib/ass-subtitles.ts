@@ -94,11 +94,17 @@ export function buildAss(o: AssOptions): string {
   // The text style's ALL CAPS applies to subtitles as well as the caption.
   const look = { ...baseLook, uppercase: baseLook.uppercase || !!o.style.uppercase };
   const tb = borderForTemplate(o.style.template);
-  const { borderStyle, shadow, back } = tb;
+  const { borderStyle, shadow } = tb;
+  // libass draws the drop shadow in BackColour: use the style's outline
+  // colour at the same strength as the preview/drawtext (70% shadow, 90% pop).
+  const shadowCol = o.style.outlineColor || "000000";
+  const back = o.style.template === "shadow" ? assColor(shadowCol, 0x4d)
+    : o.style.template === "pop" ? assColor(shadowCol, 0x1a)
+    : tb.back;
   // BorderStyle 3 (opaque box) paints the box in OutlineColour, so the box
   // template's colour/opacity go there; otherwise it's the stroke colour.
   const outlineCol = borderStyle === 3
-    ? assColor(o.style.boxColor || "000000", Math.round(255 * (1 - (o.style.boxOpacity ?? 100) / 100)) & 0xff)
+    ? assColor(o.style.boxColor || "000000", Math.round(255 * (1 - (o.style.boxOpacity ?? 62) / 100)) & 0xff)
     : assColor(o.style.outlineColor || "000000");
   // The box template's "outline" is the box padding — leave it; scale real strokes.
   const outline = borderStyle === 3 ? tb.outline : Math.round(tb.outline * look.outline * (o.style.strokeWidth ?? 1) * 10) / 10;

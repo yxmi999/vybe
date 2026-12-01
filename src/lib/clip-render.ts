@@ -20,6 +20,7 @@ import {
   TEXT_FONTS, BRAND_FONTS, watermarkGraph, fontfileOpt, sanitizeTextStyle, styleCase,
 } from "./clip-filters";
 import { resolveCustomFont, type ResolvedFont } from "./fonts";
+import { emojiTextFilters, hasEmoji } from "./text-emoji";
 import { buildAss, type SubtitleStyle } from "./ass-subtitles";
 import { sanitizeSubtitleLook, type SubtitleLook } from "./subtitle-look";
 import { withRenderSlot } from "./render-gate";
@@ -368,11 +369,24 @@ async function runFfmpegNow(args: FfmpegArgs): Promise<void> {
   // Gate a drawtext caption to its time window. `tScale` follows the same
   // rule as subtitleFilters: the speed when the filter runs after setpts, 1
   // when it runs before.
-  const captionWindow = (filter: string, tScale = 1): string => {
-    if (captionStart <= 0 && captionEnd <= 0) return filter;
+  const captionEnable = (tScale = 1): string | undefined => {
+    if (captionStart <= 0 && captionEnd <= 0) return undefined;
     const a = Math.max(0, (captionStart - trimStart) / tScale);
     const b = (captionEnd > 0 ? Math.max(a, (captionEnd - trimStart) / tScale) : Math.max(a, (trimEnd - trimStart) / tScale));
-    return `${filter}:enable='between(t,${a.toFixed(2)},${b.toFixed(2)})'`;
+    return `between(t,${a.toFixed(2)},${b.toFixed(2)})`;
+  };
+  // Caption filters (wrapped, styled, gated to the caption window). Emoji
+  // can't be drawn by drawtext, so emoji captions go through the overlay
+  // layout in lib/text-emoji; plain text keeps the drawtext path.
+  const captionFilters = async (tScale = 1): Promise<string[]> => {
+    const font = fontForText(caption, textFont);
+    const enable = captionEnable(tScale);
+    if (hasEmoji(caption)) {
+      const f = await emojiTextFilters({ text: caption, xPct: captionX, yPct: captionY, outW, outH, fontPath: font, sizeMul: captionSize, style: textStyle, enable });
+      if (f) return f;
+    }
+    return captionDrawtext(caption, captionX, captionY, outH, font, captionSize, textStyle, outW)
+      .map((f) => (enable ? `${f}:enable='${enable}'` : f));
   };
 
   // Optional cap on how long the music plays.
@@ -454,7 +468,7 @@ async function runFfmpegNow(args: FfmpegArgs): Promise<void> {
   // These sit after setpts in the chain, so their windows scale by speed.
   const textFilters: string[] = [];
   if (caption && fontPath) {
-    textFilters.push(captionWindow(captionDrawtext(caption, captionX, captionY, outH, fontForText(caption, textFont), captionSize, textStyle), speed));
+    textFilters.push(...await captionFilters(speed));
   }
   // Subtitles: libass for animated styles, else timed drawtext per segment.
   if (assFilter) textFilters.push(assFilter);
@@ -612,7 +626,7 @@ async function runFfmpegNow(args: FfmpegArgs): Promise<void> {
     const post: string[] = [];
     if (vignette) post.push("vignette=PI/4");
     if (mirror) post.push("hflip");
-    if (caption && fontPath) post.push(captionWindow(captionDrawtext(caption, captionX, captionY, outH, fontForText(caption, textFont), captionSize, textStyle)));
+    if (caption && fontPath) post.push(...await captionFilters());
     // Classic subtitles burn pre-speed here; animated (libass) go in after setpts
     // below so their ASS times match the sped-up output timeline.
     if (!animatedSubs) post.push(...subtitleFilters(subtitles, trimStart, trimEnd, outH, fontPath, textStyle, 1, subtitleX, subtitleY, subtitleSize, outW, textFont));
@@ -711,15 +725,20 @@ async function runFfmpegNow(args: FfmpegArgs): Promise<void> {
 
   async function makeCard(text: string, suffix: string): Promise<string> {
     const cardPath = path.join(tmpDir, `vybe-card-${id}-${suffix}.mp4`);
-    const cardFont = fontForText(text, fontPath);
-    const font = fontfileOpt(cardFont);
+    // Cards use the clip's text look (font, colour, outline/box, caps) so
+    // they match the rest of the edit instead of plain white default text.
+    // Size h/16 = the caption base (h/24) × 1.5; wrapped to the frame width.
+    const cardFont = fontForText(text, textFont);
+    const cardFilters = (hasEmoji(text)
+      ? await emojiTextFilters({ text, xPct: 50, yPct: 50, outW: w, outH: h, fontPath: cardFont, sizeMul: 1.5, style: textStyle })
+      : null) ?? captionDrawtext(text, 50, 50, h, cardFont, 1.5, textStyle, w);
     await run(
       ffmpeg()
         .input(`color=c=black:s=${w}x${h}:d=${cardDuration}`)
         .inputFormat("lavfi")
         .input("anullsrc=channel_layout=stereo:sample_rate=44100")
         .inputFormat("lavfi")
-        .videoFilters(`drawtext=${font}expansion=none:text=${escapeDrawtext(text)}:x=(w-text_w)/2:y=(h-text_h)/2:fontsize=${Math.max(28, Math.round(h / 16))}:fontcolor=white`)
+        .videoFilters(cardFilters.length ? cardFilters : ["null"])
         .outputOptions(["-c:v libx264", "-preset fast", "-crf 22", "-c:a aac", "-ar 44100", "-pix_fmt yuv420p", "-t", String(cardDuration)])
         .output(cardPath)
     );
@@ -750,7 +769,9 @@ async function runFfmpegNow(args: FfmpegArgs): Promise<void> {
       ffmpeg(concatPath)
         .input(musicPath)
         .complexFilter([
-          `[0:a]volume=${(videoVolume / 100).toFixed(3)}[va]`,
+          // The main segment's audio already carries videoVolume (aFilters
+          // in step 1) — applying it again here squared the change.
+          `[0:a]anull[va]`,
           `[1:a]${mtrim}volume=${(musicVolume / 100).toFixed(3)},atempo=${speed}[ma]`,
           "[va][ma]amix=inputs=2:duration=first:dropout_transition=0[aout]",
         ].join(";"))

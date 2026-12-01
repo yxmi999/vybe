@@ -2614,7 +2614,10 @@ function ClipsInner() {
   fadeOpacity = Math.max(0, Math.min(1, fadeOpacity));
 
   return (
-    <div className="flex flex-col bg-d0a text-white" style={{ minHeight: "100%" }}>
+    // Desktop with a clip open: lock the editor to the viewport so a tall
+    // inspector scrolls inside its own panel instead of stretching the row
+    // (and with it the preview stage).
+    <div className={cn("flex flex-col bg-d0a text-white min-h-full", clip && "lg:h-dvh lg:min-h-0 lg:overflow-hidden")}>
 
       {/* Hidden inputs */}
       <input ref={fileInputRef}   type="file" accept="video/*" className="hidden"
@@ -2736,7 +2739,7 @@ function ClipsInner() {
           {/* ── Video + Timeline ───────────────────────────────────────────────── */}
           {/* On mobile this column sticks to the top so the live preview stays
               visible while the controls below scroll. lg: restores the side panel. */}
-          <div className="flex flex-col lg:flex-1 min-w-0 bg-black sticky top-14 md:top-0 z-20 lg:static lg:top-auto lg:z-auto">
+          <div className="flex flex-col lg:flex-1 min-w-0 lg:min-h-0 bg-black sticky top-14 md:top-0 z-20 lg:static lg:top-auto lg:z-auto">
 
             {/* Player */}
             <div ref={stageWrapRef} className={`keep-dark relative bg-black flex items-center justify-center overflow-hidden group transition-[height] duration-200 lg:h-auto lg:min-h-[300px] lg:flex-1 ${previewCompact ? "h-[22vh] min-h-[140px]" : "h-[36vh] min-h-[210px]"}`}>
@@ -3189,7 +3192,7 @@ function ClipsInner() {
 
           {/* ── Inspector ──────────────────────────────────────────────────────── */}
           {/* Full width below the preview on mobile; fixed side panel on desktop. */}
-          <div className="w-full lg:w-[340px] xl:w-[380px] bg-d0c border-t lg:border-t-0 lg:border-l border-white/[0.06] flex flex-col flex-shrink-0 min-h-0">
+          <div className="w-full lg:w-[340px] xl:w-[380px] bg-d0c border-t lg:border-t-0 lg:border-l border-white/[0.06] flex flex-col flex-shrink-0 min-h-0 lg:overflow-hidden">
 
             {/* Clip header */}
             <div className="px-4 pt-3.5 pb-3 border-b border-white/[0.04]">

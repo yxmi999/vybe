@@ -765,7 +765,9 @@ export function sanitizeTextStyle(v: unknown): TextStyle {
 export const styleCase = (text: string, style: TextStyle) => (style.uppercase ? text.toUpperCase() : text);
 
 // The styling portion of a drawtext filter (color + outline / box / shadow).
-export function styleDrawOptions(style: TextStyle, fontsize: number): string {
+// `noBox`: the box template's padding box is drawn separately (one drawbox
+// spanning a whole line made of several text runs), so leave it off here.
+export function styleDrawOptions(style: TextStyle, fontsize: number, noBox = false): string {
   const color = hex6(style.color, "FFFFFF");
   const line = `0x${hex6(style.outlineColor, "000000")}`;
   const mul = style.strokeWidth ?? 1;
@@ -777,6 +779,7 @@ export function styleDrawOptions(style: TextStyle, fontsize: number): string {
   const stroke = (w: number) => (Math.round(w * mul) > 0 ? `:borderw=${Math.round(w * mul)}:bordercolor=${line}` : "");
   switch (style.template) {
     case "box": {
+      if (noBox) return base + (style.strokeWidth ? stroke(bw) : "");
       const op = ((style.boxOpacity ?? 62) / 100).toFixed(2);
       return `${base}:box=1:boxcolor=0x${hex6(style.boxColor, "000000")}@${op}:boxborderw=${Math.round(fontsize * 0.28)}` +
         (style.strokeWidth ? stroke(bw) : "");
@@ -807,16 +810,64 @@ export function escapeDrawtext(text: string): string {
     .replace(/([,;[\]])/g, "\\$1");  // graph delimiters → \, \; \[ \]
 }
 
-// drawtext filter for a caption centered on (xPct, yPct). Server-only (needs a font).
-export function captionDrawtext(text: string, xPct: number, yPct: number, outH: number, fontPath: string, sizeMul = 1, style: TextStyle = DEFAULT_TEXT_STYLE): string {
-  const esc = escapeDrawtext(styleCase(text, style));
+// Greedy word wrap to at most `maxChars` per line (explicit newlines kept).
+// A single word longer than the limit stays whole on its own line.
+export function wrapText(text: string, maxChars: number): string[] {
+  const out: string[] = [];
+  for (const para of text.split(/\r?\n/)) {
+    const words = para.replace(/\s+/g, " ").trim().split(" ").filter(Boolean);
+    let line = "";
+    for (const w of words) {
+      if (line && line.length + 1 + w.length > maxChars) { out.push(line); line = w; }
+      else line = line ? `${line} ${w}` : w;
+    }
+    if (line) out.push(line);
+  }
+  return out;
+}
+
+// Caption geometry shared by the plain drawtext path below and the emoji
+// path (lib/text-emoji): font size, wrap width, line pitch, and each line's
+// baseline as a px offset from the caption's centre. Baselines (not box tops)
+// are what keep lines and mixed text/emoji runs level — drawtext puts the
+// baseline at `y + ascent`, so a run is placed with `y=<baseline>-ascent`.
+export function captionGeometry(lineCount: number, outH: number, sizeMul: number, style: TextStyle) {
   const fontsize = Math.max(12, Math.round(((outH || 1920) / CAPTION_BASE_DIVISOR) * sizeMul));
+  // Box lines get extra room for their padding so the boxes don't overlap.
+  const lineH = Math.round(fontsize * (style.template === "box" ? 1.6 : 1.18));
+  // +0.36em drops the baseline so the cap height, not the box, is centred.
+  const baseline = (i: number) => Math.round((i - (lineCount - 1) / 2) * lineH + fontsize * 0.36);
+  return { fontsize, lineH, baseline, maxWidth: 0.9 };
+}
+
+// drawtext filters for a caption centered on (xPct, yPct) — one per line.
+// Server-only (needs a font). drawtext never wraps, but the preview does
+// (max-width 92% of the frame), so a long caption used to run off both edges
+// of the export. Pass `outW` to wrap the same way; each line is centered on
+// xPct and the block is centered on yPct. Text with emoji goes through
+// lib/text-emoji instead (drawtext can't draw colour emoji).
+export function captionDrawtext(text: string, xPct: number, yPct: number, outH: number, fontPath: string, sizeMul = 1, style: TextStyle = DEFAULT_TEXT_STYLE, outW = 0): string[] {
+  const { fontsize, maxWidth } = captionGeometry(1, outH, sizeMul, style);
   const cx = (Math.max(0, Math.min(100, xPct)) / 100).toFixed(4);
   const cy = (Math.max(0, Math.min(100, yPct)) / 100).toFixed(4);
   const font = fontfileOpt(fontPath);
-  // No commas in x/y expressions, so this is safe to comma-join with other filters.
-  return `drawtext=${font}expansion=none:text=${esc}:x=(w*${cx}-text_w/2):y=(h*${cy}-text_h/2):` +
-    `fontsize=${fontsize}:${styleDrawOptions(style, fontsize)}`;
+  const cased = styleCase(text, style);
+  // Average glyph ≈ 0.58em for the bundled faces (wider in ALL CAPS).
+  const maxChars = outW > 0
+    ? Math.max(6, Math.floor((outW * maxWidth) / (fontsize * (style.uppercase ? 0.68 : 0.58))))
+    : Number.MAX_SAFE_INTEGER;
+  const lines = wrapText(cased, maxChars);
+  if (lines.length === 0) return [];
+  const opts = `fontsize=${fontsize}:${styleDrawOptions(style, fontsize)}`;
+  // No commas in x/y expressions, so these are safe to comma-join with other filters.
+  if (lines.length === 1) {
+    return [`drawtext=${font}expansion=none:text=${escapeDrawtext(lines[0])}:x=(w*${cx}-text_w/2):y=(h*${cy}-text_h/2):${opts}`];
+  }
+  const geo = captionGeometry(lines.length, outH, sizeMul, style);
+  return lines.map((ln, i) => {
+    const b = geo.baseline(i);
+    return `drawtext=${font}expansion=none:text=${escapeDrawtext(ln)}:x=(w*${cx}-text_w/2):y=(h*${cy}${b < 0 ? "" : "+"}${b}-ascent):${opts}`;
+  });
 }
 
 // Brand watermark — the "Vybe." wordmark in Space Grotesk Bold (the dashboard
