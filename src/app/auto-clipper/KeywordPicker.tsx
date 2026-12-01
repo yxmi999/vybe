@@ -120,7 +120,7 @@ export default function KeywordPicker({ value, onChange }: { value: string[]; on
           <li><span className="text-white/75">Loose on purpose:</span> “big win” also catches BIGGG WINNN, #bigwin, biggest win.</li>
           <li><span className="text-white/75">Multipliers:</span> “100x” catches any 100× or bigger — x250, 1,000x, 2.5kx.</li>
           <li><span className="text-white/75">Emotes:</span> type the emote name — “clap” catches Clap, EZ Clap, peepoClap.</li>
-          <li><span className="text-white/75">Two places:</span> chat mentions find the moments, then we listen to the stream to confirm it was said.</li>
+          <li><span className="text-white/75">Voice spikes win:</span> we listen to each moment — a keyword the streamer <em>screams</em> 📣 ranks above one said calmly 🎙, which ranks above chat only 💬.</li>
           <li><span className="text-white/75">Short words</span> (“W”, “GG”) match whole words only.</li>
           <li><span className="text-white/75">Use chat words:</span> what viewers spam works better than descriptions (“jackpot”, not “a big moment”).</li>
         </ul>

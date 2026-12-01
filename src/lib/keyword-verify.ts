@@ -16,7 +16,8 @@ import ffmpeg from "fluent-ffmpeg";
 import { extractVodSection, type VodPlatform } from "./vod-extract";
 import { resolveToTempFile, deleteStored } from "./storage";
 import { groqAvailable, transcribe, speechWords } from "./groq";
-import { whichKeywords } from "./keyword-match";
+import { whichKeywords, keywordSpans } from "./keyword-match";
+import { decodePcm, spanLoudness } from "./voice-loudness";
 
 /**
  * Which keywords/phrases appear in a Whisper transcript — the same fuzzy
@@ -34,9 +35,24 @@ const schema = z.object({
   matched: z.array(z.string()).describe("Which of the requested keywords/phrases matched — exact strings copied from the input list, not paraphrased. Empty if none did."),
 });
 
-export type KeywordVerifyResult = { matched: boolean; matchedKeywords: string[] };
+export type KeywordVerifyResult = {
+  matched: boolean;
+  matchedKeywords: string[];
+  // Keywords the streamer SCREAMED (a voice spike on the word itself), and
+  // how many dB above their normal level the loudest keyword was. Only from
+  // the Whisper path, which has word timings.
+  shoutedKeywords?: string[];
+  loudnessDb?: number;
+};
 
 const NO_MATCH: KeywordVerifyResult = { matched: false, matchedKeywords: [] };
+
+export type KeywordVerifyOpts = {
+  windowSec?: number;
+  // The stream's typical loud level (median of the whole-VOD audio scan, dB):
+  // lets a scream that fills the whole clip still read as a scream.
+  streamBaselineDb?: number | null;
+};
 
 /**
  * Cut a short window around a candidate moment, transcribe its audio, and
@@ -49,8 +65,9 @@ export async function verifyKeywordsInSection(
   ref: string,
   t: number,
   keywords: string[],
-  windowSec = 20,
+  opts: KeywordVerifyOpts = {},
 ): Promise<KeywordVerifyResult> {
+  const windowSec = opts.windowSec ?? 20;
   if (keywords.length === 0 || (!groqAvailable() && !process.env.GOOGLE_GENERATIVE_AI_API_KEY)) return NO_MATCH;
 
   const start = Math.max(0, t - windowSec / 2);
@@ -83,9 +100,24 @@ export async function verifyKeywordsInSection(
     if (groqAvailable()) {
       try {
         const t = await transcribe(audio);
-        const said = speechWords(t).map((w) => w.word).join(" ");
-        const matchedKeywords = keywordsInTranscript(said, keywords);
-        return { matched: matchedKeywords.length > 0, matchedKeywords };
+        const words = speechWords(t);
+        const spans = keywordSpans(words.map((w) => w.word), keywords);
+        // Glued/odd spellings the word-span pass can't place still count as said.
+        const matchedKeywords = [...new Set([...spans.map((s) => s.keyword), ...keywordsInTranscript(words.map((w) => w.word).join(" "), keywords)])];
+        if (matchedKeywords.length === 0) return NO_MATCH;
+        // How loudly were those exact words said? A scream ranks far above talk.
+        let shoutedKeywords: string[] = [];
+        let loudnessDb: number | undefined;
+        if (spans.length) {
+          try {
+            const loud = spanLoudness(await decodePcm(tmpPath), words, spans, opts.streamBaselineDb);
+            shoutedKeywords = [...new Set(loud.filter((l) => l.shouted).map((l) => l.keyword))];
+            loudnessDb = Math.max(...loud.map((l) => l.overNormal));
+          } catch (err) {
+            console.error("[keyword-verify] loudness failed:", err instanceof Error ? err.message : err);
+          }
+        }
+        return { matched: true, matchedKeywords, shoutedKeywords, loudnessDb };
       } catch (err) {
         console.error("[keyword-verify] Groq failed, falling back to Gemini:", err instanceof Error ? err.message : err);
         if (!process.env.GOOGLE_GENERATIVE_AI_API_KEY) return NO_MATCH;
@@ -128,23 +160,34 @@ export async function verifyKeywordsInSection(
  * tags into one final ordering pass instead of each pass fighting over
  * reordering. No-op when no keywords were requested.
  */
+export type KeywordTags = {
+  keywordMatch?: boolean; matchedKeywords?: string[];
+  keywordShouted?: boolean; shoutedKeywords?: string[]; keywordLoudness?: number;
+};
+
 export async function tagKeywordMatches<T extends { t: number }>(
   platform: VodPlatform,
   ref: string,
   moments: T[],
   keywords: string[],
   concurrency = 3,
-): Promise<(T & { keywordMatch?: boolean; matchedKeywords?: string[] })[]> {
+  opts: KeywordVerifyOpts = {},
+): Promise<(T & KeywordTags)[]> {
   if (keywords.length === 0) return moments;
 
-  const tagged = new Array<T & { keywordMatch?: boolean; matchedKeywords?: string[] }>(moments.length);
+  const tagged = new Array<T & KeywordTags>(moments.length);
   let next = 0;
   await Promise.all(
     Array.from({ length: Math.min(concurrency, moments.length) }, async () => {
       while (next < moments.length) {
         const i = next++;
-        const result = await verifyKeywordsInSection(platform, ref, moments[i].t, keywords);
-        tagged[i] = { ...moments[i], keywordMatch: result.matched, matchedKeywords: result.matchedKeywords };
+        const result = await verifyKeywordsInSection(platform, ref, moments[i].t, keywords, opts);
+        tagged[i] = {
+          ...moments[i], keywordMatch: result.matched, matchedKeywords: result.matchedKeywords,
+          keywordShouted: (result.shoutedKeywords?.length ?? 0) > 0,
+          shoutedKeywords: result.shoutedKeywords,
+          keywordLoudness: result.loudnessDb,
+        };
       }
     }),
   );
@@ -166,7 +209,10 @@ export async function applyKeywordVerification<T extends { t: number }>(
 ): Promise<(T & { keywordMatch?: boolean; matchedKeywords?: string[] })[]> {
   if (keywords.length === 0) return moments;
   const tagged = await tagKeywordMatches(platform, ref, moments, keywords, concurrency);
-  const confirmed = tagged.filter((m) => m.keywordMatch);
-  const rest = tagged.filter((m) => !m.keywordMatch);
-  return [...confirmed, ...rest];
+  // Screamed first, then said, then the rest — original order within each.
+  return [
+    ...tagged.filter((m) => m.keywordShouted),
+    ...tagged.filter((m) => m.keywordMatch && !m.keywordShouted),
+    ...tagged.filter((m) => !m.keywordMatch),
+  ];
 }

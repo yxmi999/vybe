@@ -45,6 +45,9 @@ type Moment = {
   keywordMatch?: boolean;      // transcript-confirmed: a keyword was actually said
   matchedKeywords?: string[];  // which requested keywords were confirmed
   chatKeywords?: string[];     // which requested keywords chat used here
+  keywordShouted?: boolean;    // a keyword was SCREAMED (voice spike on the word)
+  shoutedKeywords?: string[];
+  keywordLoudness?: number;    // dB above the streamer's normal level
 };
 
 // Kick only buckets time as day/week/month/all, so its last option reads
@@ -134,7 +137,7 @@ export default function AutoClipperPage() {
   }
   // Keywords the last scan ran with (results filter + notes use these, not the live edit).
   const [scannedKeywords, setScannedKeywords] = useState<string[]>([]);
-  const [onlyKeyword, setOnlyKeyword] = useState(false);
+  const [kwFilter, setKwFilter] = useState<"all" | "keyword" | "screamed">("all");
 
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
@@ -277,7 +280,7 @@ export default function AutoClipperPage() {
     setSelectedVod(v); setMoments([]); setMomentNote(""); setError(""); setAnalyzing(true); setAdj({});
     try {
       const kw = keywords;
-      setScannedKeywords(kw); setOnlyKeyword(false);
+      setScannedKeywords(kw); setKwFilter("all");
       const body =
         platform === "twitch" ? { videoId: v.uuid, durationSec: v.durationSec, count: limit, keywords: kw }
         : platform === "youtube" ? { videoId: v.uuid, durationSec: v.durationSec, count: limit, keywords: kw }
@@ -772,14 +775,20 @@ export default function AutoClipperPage() {
 
               {scannedKeywords.length > 0 && (() => {
                 const hits = moments.filter((m) => m.keywordMatch || m.keywordHit).length;
+                const screams = moments.filter((m) => m.keywordShouted).length;
+                const tabs = [
+                  ["all", `All · ${moments.length}`, moments.length],
+                  ["keyword", `Keyword matches · ${hits}`, hits],
+                  ["screamed", `📣 Screamed · ${screams}`, screams],
+                ] as const;
                 return (
                   <div className="mb-3 flex flex-wrap items-center gap-2">
                     <div className="flex h-8 rounded-lg overflow-hidden border border-white/[0.08] bg-black/20" role="radiogroup" aria-label="Show">
-                      {([[false, `All moments · ${moments.length}`], [true, `Keyword matches · ${hits}`]] as const).map(([v, l]) => (
-                        <button key={String(v)} type="button" role="radio" aria-checked={onlyKeyword === v}
-                          disabled={v && hits === 0} onClick={() => setOnlyKeyword(v)}
-                          className={`px-3 text-[12px] font-medium transition-colors disabled:opacity-40 disabled:cursor-not-allowed ${
-                            onlyKeyword === v ? "bg-violet-600/25 text-violet-200" : "text-white/45 hover:text-white/75"}`}>
+                      {tabs.map(([v, l, n]) => (
+                        <button key={v} type="button" role="radio" aria-checked={kwFilter === v}
+                          disabled={v !== "all" && n === 0} onClick={() => setKwFilter(v)}
+                          className={`px-3 text-[12px] font-medium whitespace-nowrap transition-colors border-l border-white/[0.05] first:border-l-0 disabled:opacity-40 disabled:cursor-not-allowed ${
+                            kwFilter === v ? "bg-violet-600/25 text-violet-200" : "text-white/45 hover:text-white/75"}`}>
                           {l}
                         </button>
                       ))}
@@ -796,7 +805,7 @@ export default function AutoClipperPage() {
               })()}
 
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                {moments.filter((m) => !onlyKeyword || m.keywordMatch || m.keywordHit).map((m) => (
+                {moments.filter((m) => kwFilter === "all" || (kwFilter === "screamed" ? m.keywordShouted : m.keywordMatch || m.keywordHit)).map((m) => (
                   <div key={m.rank} className="bg-d12 border border-white/[0.06] rounded-2xl p-4 hover:border-white/[0.12] transition-colors flex flex-col">
                     <div className="flex items-center gap-2.5 mb-2">
                       {m.rank === 1 ? (
@@ -813,7 +822,12 @@ export default function AutoClipperPage() {
                           <Scissors size={9} /> Chat said clip
                         </span>
                       )}
-                      {m.keywordMatch ? (
+                      {m.keywordShouted ? (
+                        <span className="flex items-center gap-1 text-[9px] font-bold px-1.5 py-0.5 rounded-md bg-amber-500/20 text-amber-200 border border-amber-400/30"
+                          title={`Screamed: ${(m.shoutedKeywords ?? []).join(", ")}${m.keywordLoudness ? ` — ${m.keywordLoudness} dB louder than normal` : ""}`}>
+                          📣 Screamed{m.keywordLoudness ? ` +${Math.round(m.keywordLoudness)} dB` : ""}
+                        </span>
+                      ) : m.keywordMatch ? (
                         <span className="flex items-center gap-1 text-[9px] font-bold px-1.5 py-0.5 rounded-md bg-emerald-500/20 text-emerald-200 border border-emerald-400/30"
                           title={m.matchedKeywords?.length ? `Confirmed said: ${m.matchedKeywords.join(", ")}` : "A requested keyword was confirmed spoken here"}>
                           <Search size={9} /> Keyword match
@@ -855,13 +869,18 @@ export default function AutoClipperPage() {
                       onReset={() => setAdj((p) => { const n = { ...p }; delete n[m.t]; return n; })}
                     />
                     {(() => {
-                      const said = m.matchedKeywords ?? [];
-                      const chat = (m.chatKeywords ?? []).filter((k) => !said.includes(k));
-                      if (!said.length && !chat.length) return null;
+                      const screamed = m.shoutedKeywords ?? [];
+                      const said = (m.matchedKeywords ?? []).filter((k) => !screamed.includes(k));
+                      const chat = (m.chatKeywords ?? []).filter((k) => !said.includes(k) && !screamed.includes(k));
+                      if (!screamed.length && !said.length && !chat.length) return null;
                       return (
                         <div className="mb-3 flex flex-wrap gap-1">
+                          {screamed.map((k) => (
+                            <span key={`x-${k}`} title="Screamed on stream — a voice spike on the word itself"
+                              className="text-[10px] px-1.5 py-0.5 rounded-md bg-amber-500/15 border border-amber-400/30 text-amber-200 font-semibold">📣 {k}</span>
+                          ))}
                           {said.map((k) => (
-                            <span key={`s-${k}`} title="Said on stream (transcript)"
+                            <span key={`s-${k}`} title="Said on stream, at normal volume"
                               className="text-[10px] px-1.5 py-0.5 rounded-md bg-emerald-500/15 border border-emerald-400/25 text-emerald-200">🎙 {k}</span>
                           ))}
                           {chat.map((k) => (

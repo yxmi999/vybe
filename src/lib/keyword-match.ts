@@ -105,3 +105,33 @@ export function matchesKeywordList(text: string, keywords: string[]): boolean {
   const compactText = toks.join("");
   return compiled(keywords).some((m) => matchOne(m, toks, compactText, text));
 }
+
+/**
+ * Where keywords occur in a list of spoken words (e.g. Whisper's timed
+ * words): each hit as the keyword plus the [from, to] word indices it spans,
+ * so the caller can measure how loudly those exact words were said.
+ */
+export function keywordSpans(words: string[], keywords: string[]): { keyword: string; from: number; to: number }[] {
+  if (keywords.length === 0 || words.length === 0) return [];
+  // Flatten to normalized tokens, remembering which word each came from.
+  const toks: string[] = [];
+  const owner: number[] = [];
+  words.forEach((w, i) => { for (const t of tokens(w)) { toks.push(t); owner.push(i); } });
+  const out: { keyword: string; from: number; to: number }[] = [];
+  for (const m of compiled(keywords)) {
+    if (m.kind === "raw") continue;   // emoji etc. aren't spoken
+    if (m.kind === "mult") {
+      toks.forEach((t, i) => { const v = multiplierOf(t); if (v != null && v >= m.min) out.push({ keyword: m.label, from: owner[i], to: owner[i] }); });
+      continue;
+    }
+    const k = m.tokens;
+    for (let i = 0; i + k.length <= toks.length; i++) {
+      let ok = true;
+      for (let j = 0; j < k.length && ok; j++) ok = wordMatches(k[j], toks[i + j]);
+      if (ok) out.push({ keyword: m.label, from: owner[i], to: owner[i + k.length - 1] });
+    }
+    // Glued in one spoken word ("letsgo").
+    if (k.length > 1) words.forEach((w, i) => { if (tokens(w).join("").includes(m.compact)) out.push({ keyword: m.label, from: i, to: i }); });
+  }
+  return out;
+}

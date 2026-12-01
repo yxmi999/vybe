@@ -1,0 +1,54 @@
+// The last step of a Twitch/Kick VOD scan, shared so both platforms rank the
+// same way. Without keywords: the top moments get the AI reaction check.
+// With keywords: a bigger pool of candidates (chat spikes, keyword chat and
+// loud audio) is listened to first — was a keyword said, and was it SCREAMED?
+// — then the best `want` survive and get the reaction check.
+import { resortShortlist } from "./chat-highlights";
+import { tagKeywordMatches } from "./keyword-verify";
+import { tagReactions } from "./reaction-verify";
+import type { VodPlatform } from "./vod-extract";
+import type { HighlightMoment } from "./twitch-highlights";
+
+/** Candidates listened to for keywords per scan (each is a ~20s cut + transcription). */
+export const VOICE_POOL = 16;
+
+/** How many candidates to carry into finalizeHighlights for a scan wanting `want`. */
+export function poolSize(want: number, keywords: string[]): number {
+  return keywords.length ? Math.max(want, Math.min(VOICE_POOL, want * 2)) : want;
+}
+
+export async function finalizeHighlights(
+  platform: VodPlatform,
+  ref: string | undefined,
+  pool: HighlightMoment[],
+  want: number,
+  keywords: string[],
+  streamBaselineDb?: number | null,
+): Promise<HighlightMoment[]> {
+  let top = pool;
+  if (keywords.length > 0 && ref) {
+    const tagged = await tagKeywordMatches(platform, ref, pool, keywords, 4, { streamBaselineDb });
+    top = resortShortlist(tagged);
+  }
+  top = top.slice(0, want);
+  const reacted = ref ? await tagReactions(platform, ref, top) : top;
+  const combined = top.map((m, i) => ({ ...m, ...reacted[i] }));
+  return resortShortlist(combined).map((m, idx) => ({ ...m, rank: idx + 1 }));
+}
+
+/**
+ * Median of a whole-VOD loudness scan — "the stream's typical loud level".
+ * The scan fills windows it never measured (silence, or past a timeout on a
+ * long VOD) with its quietest value, so those are dropped; with too little
+ * real coverage, or an implausibly quiet result, there's no baseline (the
+ * scream check then compares against the streamer's speech in the clip only).
+ */
+export function streamBaseline(levels: number[] | undefined | null): number | null {
+  const all = (levels ?? []).filter(Number.isFinite);
+  if (all.length === 0) return null;
+  const floor = Math.min(...all);
+  const real = all.filter((v) => v > floor + 0.01).sort((a, b) => a - b);
+  if (real.length < Math.max(20, all.length * 0.3)) return null;
+  const med = real[real.length >> 1];
+  return med > -60 ? med : null;
+}

@@ -5,12 +5,11 @@ import { kickGet } from "./kick";
 import {
   isHype, isClipRequest, matchesKeywords, cleanMessage, smooth, pickPeaks, pMap, sharpnessFactor, median, fuse,
   uniqueChatterFactor, HYPE_WEIGHT, CLIP_REQUEST_WEIGHT, KEYWORD_WEIGHT,
-  percentile, normalize01, nearestIndex, mergeCandidateTimes, pickTopSpaced, resortShortlist,
+  percentile, normalize01, nearestIndex, mergeCandidateTimes, pickTopSpaced,
   keywordPeakTimes, unionTimes, whichKeywords, KEYWORD_HIT_BOOST,
   AUDIO_SIGNAL_WEIGHT, AUDIO_MERGE_WINDOW_SEC,
 } from "./chat-highlights";
-import { tagKeywordMatches } from "./keyword-verify";
-import { tagReactions } from "./reaction-verify";
+import { finalizeHighlights, poolSize, streamBaseline } from "./highlight-finalize";
 import { scanVodAudioEnergy, type LoudnessScan } from "./audio-signal";
 import type { HighlightMoment, ScanResult } from "./twitch-highlights";
 
@@ -89,15 +88,7 @@ function prepareAudio(scan: LoudnessScan): { offsets: number[]; smoothed: number
   return { offsets, smoothed, norm: normalize01(smoothed) };
 }
 
-/** Shared tail: transcript-confirm keywords + classify genuine audio reactions on the shortlist only, then one final ordering pass. */
-async function finalizeShortlist(vodRef: string | undefined, moments: HighlightMoment[], keywords: string[]) {
-  const [withKeywords, withReactions] = await Promise.all([
-    keywords.length > 0 && vodRef ? tagKeywordMatches("kick", vodRef, moments, keywords) : Promise.resolve(moments),
-    vodRef ? tagReactions("kick", vodRef, moments) : Promise.resolve(moments),
-  ]);
-  const combined = moments.map((m, i) => ({ ...m, ...withKeywords[i], ...withReactions[i] }));
-  return resortShortlist(combined).map((m, idx) => ({ ...m, rank: idx + 1 }));
-}
+
 
 /**
  * Scan a Kick VOD's chat replay (and its audio, when the VOD uuid is given)
@@ -163,7 +154,7 @@ export async function scanKickVodHighlights(opts: {
     // Low/no-chat VOD — fall back to ranking by audio energy alone instead
     // of failing outright.
     const minGap = Math.max(180, audioScan!.windowSec * 10);
-    const peakIdx = pickPeaks(audio.smoothed, audio.offsets, minGap, want);
+    const peakIdx = pickPeaks(audio.smoothed, audio.offsets, minGap, poolSize(want, kw));
     const moments: HighlightMoment[] = peakIdx
       .map((w) => ({ t: Math.round(audio.offsets[w]), level: audio.norm[w] }))
       .sort((a, b) => b.level - a.level)
@@ -176,7 +167,7 @@ export async function scanKickVodHighlights(opts: {
         audioLevel: Math.round(m.level * 100),
         audioSpike: true,
       }));
-    const ranked = await finalizeShortlist(ref, moments, kw);
+    const ranked = await finalizeHighlights("kick", ref, moments, want, kw, streamBaseline(audioScan?.levels));
     return { ok: true, moments: ranked, scanned: offsets.length, stepSec: step, baselineMsgsPer5: 0 };
   }
 
@@ -201,7 +192,8 @@ export async function scanKickVodHighlights(opts: {
   let audioTimes: number[] = [];
   if (audio) {
     const audioMinGap = Math.max(180, audioScan!.windowSec * 10);
-    audioTimes = pickPeaks(audio.smoothed, audio.offsets, audioMinGap, want * 2).map((i) => audio.offsets[i]);
+    // Keyword hunts look at more loud moments: a screamed keyword is a voice spike.
+    audioTimes = pickPeaks(audio.smoothed, audio.offsets, audioMinGap, kw.length ? Math.max(want * 2, 16) : want * 2).map((i) => audio.offsets[i]);
   }
   const merged = mergeCandidateTimes(chatTimes, audioTimes, AUDIO_MERGE_WINDOW_SEC);
 
@@ -256,7 +248,13 @@ export async function scanKickVodHighlights(opts: {
   // Re-space across the merged union — chat-only and audio-only peaks were
   // each spaced within their own channel but not against each other.
   // A chat keyword mention is an explicit "this is what I want" — weigh it in.
-  const spaced = pickTopSpaced(refined, (c) => c.fused * (c.keywordHit ? KEYWORD_HIT_BOOST : 1), minGap, want);
+  // With keywords, loud moments get a lift too (screams are voice spikes), and
+  // a bigger pool goes on to the listen-for-keywords step.
+  const spaced = pickTopSpaced(
+    refined,
+    (c) => c.fused * (c.keywordHit ? KEYWORD_HIT_BOOST : 1) * (kw.length ? 1 + (c.audioLevel ?? 0) / 100 : 1),
+    minGap, poolSize(want, kw),
+  );
 
   const moments: HighlightMoment[] = spaced
     .sort((a, b) => b.fused - a.fused)
@@ -279,7 +277,7 @@ export async function scanKickVodHighlights(opts: {
   // reactions on the shortlist, using the VOD uuid if the client sent one
   // (Kick's chat-window scan doesn't need it, but cutting a section for
   // either verification pass does).
-  const ranked = await finalizeShortlist(ref, moments, kw);
+  const ranked = await finalizeHighlights("kick", ref, moments, want, kw, streamBaseline(audioScan?.levels));
 
   return { ok: true, moments: ranked, scanned: offsets.length, stepSec: step, baselineMsgsPer5 };
 }

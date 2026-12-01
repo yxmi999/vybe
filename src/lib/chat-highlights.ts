@@ -267,14 +267,18 @@ export function pickTopSpaced<T extends { t: number }>(
  * without a second blunt "float to top" flattening real score gaps.
  */
 export function resortShortlist<T extends {
-  score: number; keywordMatch?: boolean; keywordHit?: boolean; reactionConfirmed?: boolean; reactionIntensity?: number;
+  score: number; keywordMatch?: boolean; keywordHit?: boolean; keywordShouted?: boolean; keywordLoudness?: number;
+  reactionConfirmed?: boolean; reactionIntensity?: number;
 }>(moments: T[]): T[] {
   return moments
     .map((m) => ({
       m,
-      boosted: m.score * (1 + (m.reactionConfirmed ? REACTION_BOOST * (m.reactionIntensity ?? 0) / 100 : 0)),
-      // Said on stream (transcript) > mentioned in chat > neither.
-      kw: m.keywordMatch ? 2 : m.keywordHit ? 1 : 0,
+      // Louder keywords rank higher within a bucket (+10% per dB over normal).
+      boosted: m.score
+        * (1 + (m.reactionConfirmed ? REACTION_BOOST * (m.reactionIntensity ?? 0) / 100 : 0))
+        * (m.keywordMatch ? 1 + Math.max(0, m.keywordLoudness ?? 0) / 10 : 1),
+      // Screamed on stream > said on stream > mentioned in chat > neither.
+      kw: m.keywordShouted ? 3 : m.keywordMatch ? 2 : m.keywordHit ? 1 : 0,
     }))
     .sort((a, b) => (b.kw - a.kw) || (b.boosted - a.boosted))
     .map(({ m }) => m);
