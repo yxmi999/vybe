@@ -255,6 +255,10 @@ function ComposeInner() {
           metadata = { isShort, videoTitle: videoTitle || content.slice(0, 100), tags: ytTags.split(",").map((t) => t.trim()).filter(Boolean), category: ytCategory, privacy: ytPrivacy };
         } else if (acc?.platform === "instagram") {
           metadata = { type: igType, videoTitle };
+        } else if (isVideoMode && videoTitle.trim()) {
+          // Other platforms don't take a separate title, but keep it so the
+          // app can show which video this post is.
+          metadata = { videoTitle: videoTitle.trim() };
         }
         const res = await fetch("/api/posts", {
           method: "POST",

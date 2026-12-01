@@ -6,12 +6,13 @@ import {
 } from "date-fns";
 import { ChevronLeft, ChevronRight, Plus, X, Send, Save, Loader2, ImagePlus, AlertCircle } from "lucide-react";
 import { platformIcon, safeFetch } from "@/lib/utils";
+import { postLabel } from "@/lib/post-title";
 import PageHeader from "@/components/PageHeader";
 import Link from "next/link";
 import { uploadFile as uploadToStorage } from "@/lib/upload-client";
 
 type Post = {
-  post: { id: number; content: string; status: string; scheduledAt: string; platform: string };
+  post: { id: number; content: string; status: string; scheduledAt: string; platform: string; metadata?: string | null };
   account: { username: string } | null;
 };
 type Account = { id: number; platform: string; username: string; isActive: boolean };
@@ -350,7 +351,7 @@ export default function CalendarPage() {
                         key={post.id}
                         className={`text-[9px] px-1.5 py-0.5 rounded truncate font-medium ${chipColor(post.status)}`}
                       >
-                        {platformIcon(post.platform)} {post.content.slice(0, 16) || "post"}
+                        {platformIcon(post.platform)} {postLabel(post).slice(0, 16) || "post"}
                       </div>
                     ))}
                     {dayPosts.length > 3 && (
@@ -397,7 +398,7 @@ export default function CalendarPage() {
                   <div key={post.id} className="flex items-center gap-3 px-5 py-3.5 border-b border-white/[0.04] hover:bg-white/[0.02] group transition-colors last:border-0">
                     <span className="text-base">{platformIcon(post.platform)}</span>
                     <div className="flex-1 min-w-0">
-                      <p className="text-sm text-white/65 truncate">{post.content}</p>
+                      <p className="text-sm text-white/65 truncate">{postLabel(post) || "Video post"}</p>
                       <p className="text-[11px] text-white/25 mt-0.5">
                         @{account?.username ?? "unknown"} · {format(new Date(post.scheduledAt), "HH:mm")}
                       </p>

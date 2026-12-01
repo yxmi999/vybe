@@ -2,6 +2,7 @@
 import { useEffect, useState } from "react";
 import Link from "next/link";
 import { platformIcon, safeFetch } from "@/lib/utils";
+import { postTitle } from "@/lib/post-title";
 import PageHeader from "@/components/PageHeader";
 import Pagination, { usePagination } from "@/components/Pagination";
 import {
@@ -96,7 +97,8 @@ export default function Dashboard() {
     setSaving(true);
     const post = posts.find((p) => p.post.id === editing.id);
     const meta = post?.post.metadata ? JSON.parse(post.post.metadata) : {};
-    if (editing.videoTitle) meta.videoTitle = editing.videoTitle;
+    if (editing.videoTitle.trim()) meta.videoTitle = editing.videoTitle.trim();
+    else delete meta.videoTitle;
     const wasFailed = editingPost?.post.status === "failed";
     await fetch("/api/posts", {
       method: "PATCH",
@@ -304,9 +306,18 @@ export default function Dashboard() {
                       </span>
                     </div>
                     <div className="flex-1 min-w-0">
-                      <p className="text-sm text-white/70 truncate">
-                        {post.content || (hasVideo ? "📹 Video post" : "(no caption)")}
-                      </p>
+                      {postTitle(post) ? (
+                        <>
+                          <p className="text-sm text-white/80 font-medium truncate">{postTitle(post)}</p>
+                          {post.content.trim() && post.content.trim() !== postTitle(post) && (
+                            <p className="text-[12px] text-white/40 truncate">{post.content}</p>
+                          )}
+                        </>
+                      ) : (
+                        <p className="text-sm text-white/70 truncate">
+                          {post.content || (hasVideo ? "📹 Video post" : "(no caption)")}
+                        </p>
+                      )}
                       <p className="text-[11px] text-white/25 mt-0.5">
                         @{account?.username ?? "unknown"} · {format(new Date(post.scheduledAt), "MMM d, yyyy HH:mm")}
                       </p>
