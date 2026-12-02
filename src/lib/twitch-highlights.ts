@@ -127,6 +127,10 @@ export type ScanDeps = {
 // extra wall time inside its budget.
 const CHAT_BUDGET_MS = 130_000;
 const DENSE_BUDGET_MS = 50_000;
+// The dense pass only uses what's left before this point (from scan start),
+// so the AI checks that follow (up to 16 transcriptions on a keyword hunt)
+// still fit inside the 300s route limit after a slow audio scan.
+const DENSE_DEADLINE_MS = 190_000;
 const BATCH_INTERVAL_MS = 2_000;
 // Areas shortlisted from the coarse grid for a dense read (≈180 extra pages).
 const AREAS = 30;
@@ -203,6 +207,7 @@ export async function scanTwitchVodHighlights(
   range?: { from: number; to: number },
   deps: ScanDeps = {},
 ): Promise<ScanResult> {
+  const scanStart = Date.now();
   const fetchPages = deps.chatPages ?? getChatPages;
   const scanAudio = deps.audio ?? ((v: string, d: number, o: { startSec?: number }) => scanVodAudioEnergy("twitch", v, d, o));
   const vid = String(videoId ?? "").trim();
@@ -307,7 +312,8 @@ export async function scanTwitchVodHighlights(
   offsets.forEach((o, i) => { if (samples[i]) pageAt.set(o, samples[i]!); });
   const denseOffsets = [...new Set(areaTimes.flatMap((t) => DENSE_STEPS.map((d) => Math.round(t + d))))]
     .filter((o) => o >= from && o < to - 10 && ![...pageAt.keys()].some((k) => Math.abs(k - o) < step / 4));
-  const densePages = denseOffsets.length ? await samplePages(vid, denseOffsets, fetchPages, DENSE_BUDGET_MS) : [];
+  const denseBudget = Math.min(DENSE_BUDGET_MS, scanStart + DENSE_DEADLINE_MS - Date.now());
+  const densePages = denseOffsets.length && denseBudget > 0 ? await samplePages(vid, denseOffsets, fetchPages, denseBudget) : [];
   denseOffsets.forEach((o, j) => { if (densePages[j]) pageAt.set(o, densePages[j]!); });
   const allPages = [...pageAt.entries()].sort((a, b) => a[0] - b[0]);
 
