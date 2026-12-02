@@ -14,13 +14,13 @@
 // the whole timeline for real crowd/streamer reactions, and both channels are
 // combined additively before quality-boosting so an audio-only moment (or a
 // chat-only one) can still surface — see mergeCandidateTimes/fuse below.
-import { getChatPages, type ChatSample } from "./twitch-gql";
+import { getChatPages, getVodClips, type ChatSample, type VodClip } from "./twitch-gql";
 import {
   isHype, isClipRequest, matchesKeywords, cleanMessage, smooth, pickPeaks, median,
   uniqueChatterFactor, HYPE_WEIGHT, CLIP_REQUEST_WEIGHT, KEYWORD_WEIGHT,
   normalize01, nearestIndex, pickTopSpaced,
   keywordPeakTimes, unionTimes, whichKeywords, KEYWORD_HIT_BOOST, AUDIO_MERGE_WINDOW_SEC,
-  areaScore, pageRate, shoutShare, AREA_RADIUS_SEC,
+  areaScore, pageRate, shoutShare, AREA_RADIUS_SEC, clippedMoments,
 } from "./chat-highlights";
 import { finalizeHighlights, poolSize, streamBaseline } from "./highlight-finalize";
 import { scanVodAudioEnergy, type LoudnessScan } from "./audio-signal";
@@ -45,6 +45,8 @@ export type HighlightMoment = {
   keywordLoudness?: number;    // dB the loudest keyword was above the streamer's normal level
   audioLevel?: number;         // 0-100 normalized audio energy near this moment (absent if the audio pass failed)
   audioSpike?: boolean;        // this candidate came from an audio spike with little/no chat contribution
+  viewerClips?: number;        // viewers already clipped this moment (how many clips)
+  viewerClipViews?: number;    // …and how many views those clips got
   reactionKind?: string;       // AI-classified reaction ("laughter", "crowd_cheer", "shock_gasp", "hype_yelling", "none")
   reactionIntensity?: number;  // 0-100
   reactionConfirmed?: boolean; // genuine reaction confirmed by the AI audio check
@@ -115,6 +117,7 @@ function scorePage(page: ChatSample[], keywords: string[] = []): PageScore {
 export type ScanDeps = {
   chatPages?: (videoId: string, offsets: number[]) => Promise<(ChatSample[] | null)[]>;
   audio?: (videoId: string, durationSec: number, opts: { startSec?: number }) => Promise<LoudnessScan | null>;
+  viewerClips?: (videoId: string) => Promise<VodClip[]>;
 };
 
 // Twitch throttles chat-replay BURSTS: after ~90 pages in quick succession it
@@ -236,11 +239,13 @@ export async function scanTwitchVodHighlights(
   const offsets: number[] = [];
   for (let t = Math.max(30, from); t < to - 10; t += step) offsets.push(t);
 
-  const [samples, audioScan] = await Promise.all([
+  const [samples, audioScan, vodClips] = await Promise.all([
     samplePages(vid, offsets, fetchPages),
     (range
       ? scanAudio(vid, span, { startSec: from })
       : scanAudio(vid, dur, {})).catch(() => null),
+    // Best-effort: no clips (or a failed lookup) just means chat-only ranking.
+    (deps.viewerClips ?? getVodClips)(vid).catch(() => [] as VodClip[]),
   ]);
 
   const audio = audioScan ? prepareAudio(audioScan) : null;
@@ -334,14 +339,36 @@ export async function scanTwitchVodHighlights(
       msgsPer5: Math.round(pageRate(page) * 5),
       clipRequested: sc.clipRequested, keywordHit: sc.keywordHit,
       chatKeywords: keywords.length ? [...new Set(pages.flat().flatMap((x) => whichKeywords(x.text, keywords)))] : undefined,
+      viewerClips: undefined as number | undefined, viewerClipViews: undefined as number | undefined,
     };
   }).filter((a) => a.page.length > 0);
+
+  // ── Moments viewers already clipped: the most direct evidence there is, so
+  // they rank above every chat-found moment (most viewed first); chat fills
+  // the rest. ──
+  const chatTop = Math.max(...areas.map((a) => a.value), 1e-9);
+  const clipped = clippedMoments(vodClips).filter((c) => c.t >= from && c.t < to);
+  const maxViews = Math.max(...clipped.map((c) => c.views), 1);
+  const clipCandidates = clipped.map((c) => {
+    const near = allPages.filter(([o]) => Math.abs(o - c.t) <= AREA_RADIUS_SEC);
+    const [, page] = near.reduce<[number, ChatSample[]]>((best, cur) => (pageRate(cur[1]) > pageRate(best[1]) ? cur : best), [c.t, []]);
+    const sc = scorePage(near.flatMap(([, p]) => p), keywords);
+    const audioIdx = audio ? nearestIndex(audio.offsets, c.t) : -1;
+    return {
+      t: c.t, page, value: chatTop * (1 + c.views / maxViews),
+      audioLevel: audioIdx >= 0 ? Math.round(audio!.norm[audioIdx] * 100) : undefined,
+      msgsPer5: Math.round(pageRate(page) * 5),
+      clipRequested: sc.clipRequested, keywordHit: sc.keywordHit,
+      chatKeywords: keywords.length ? [...new Set(near.flatMap(([, p]) => p).flatMap((x) => whichKeywords(x.text, keywords)))] : undefined,
+      viewerClips: c.clips, viewerClipViews: c.views,
+    };
+  });
 
   // A chat keyword mention is an explicit "this is what I want" — weigh it in.
   // With keywords, loud moments get a lift too (screams are voice spikes), and
   // a bigger pool goes on to the listen-for-keywords step.
   const spaced = pickTopSpaced(
-    areas,
+    [...clipCandidates, ...areas],
     (a) => a.value * (a.keywordHit ? KEYWORD_HIT_BOOST : 1) * (keywords.length ? 1 + (a.audioLevel ?? 0) / 100 : 1),
     minGap, poolSize(want, keywords),
   );
@@ -361,6 +388,8 @@ export async function scanTwitchVodHighlights(
       clipRequested: m.clipRequested,
       keywordHit: m.keywordHit,
       audioLevel: m.audioLevel,
+      viewerClips: m.viewerClips,
+      viewerClipViews: m.viewerClipViews,
     }));
 
   return finalizeShortlist(vid, moments, want, keywords, offsets.length, step, baselineMsgsPer5, streamBaseline(audioScan?.levels));

@@ -367,5 +367,43 @@ export function areaScore(pages: { rate: number; msgs: { text: string; author?: 
   return (meanRate / Math.max(baseRate, 0.01)) * distinct * (1 + shouted);
 }
 
+// ── Viewer clips ─────────────────────────────────────────────────────────────
+// A clip a viewer already cut from the VOD is the most direct evidence of a
+// moment worth clipping. Several viewers often clip the same moment, so
+// overlapping clips are one moment and their views add up.
+
+/** Clips with fewer views than this are noise (test clips, a viewer's friend). */
+export const MIN_VIEWER_CLIP_VIEWS = 10;
+
+export type ClippedMoment = { t: number; views: number; clips: number };
+
+/**
+ * Group viewer clips into moments: clips whose middles are within `mergeSec`
+ * of a group's first clip join it. A moment sits at the view-weighted middle
+ * of its clips. Best (most viewed) first.
+ */
+export function clippedMoments(
+  clips: { offset: number; duration: number; views: number }[],
+  mergeSec = 60,
+  minViews = MIN_VIEWER_CLIP_VIEWS,
+): ClippedMoment[] {
+  const mids = clips
+    .filter((c) => c.views >= minViews)
+    .map((c) => ({ mid: c.offset + c.duration / 2, views: c.views }))
+    .sort((a, b) => a.mid - b.mid);
+  const groups: { anchor: number; items: typeof mids }[] = [];
+  for (const m of mids) {
+    const g = groups[groups.length - 1];
+    if (g && m.mid - g.anchor <= mergeSec) g.items.push(m);
+    else groups.push({ anchor: m.mid, items: [m] });
+  }
+  return groups
+    .map(({ items }) => {
+      const views = items.reduce((s, x) => s + x.views, 0);
+      return { t: Math.round(items.reduce((s, x) => s + x.mid * x.views, 0) / views), views, clips: items.length };
+    })
+    .sort((a, b) => b.views - a.views);
+}
+
 /** Ranking score for the shortlist: a chat keyword mention is a strong, explicit vote. */
 export const KEYWORD_HIT_BOOST = 3;

@@ -29,6 +29,7 @@ import {
   shoutShare,
   pageRate,
   areaScore,
+  clippedMoments,
 } from "../src/lib/chat-highlights";
 import { snapToSilence } from "../src/lib/silence";
 import { refineBoxToEdges, detectContentRows } from "../src/lib/facecam";
@@ -123,6 +124,22 @@ section("area scoring");
   ok("many chatters beat a few spammers", areaScore([A(page(50, 5))], 2) > areaScore([A(page(50, 5, "hi", 3))], 2));
   ok("shouting lifts the score", areaScore([A(page(50, 5, "LETS GO"))], 2) > areaScore([A(page(50, 5, "lets go"))], 2));
   ok("score is relative to the VOD's normal rate", approx(areaScore([A(page(50, 5))], 2), 2 * areaScore([A(page(50, 5))], 4)));
+}
+
+// ── Viewer clips → moments ─────────────────────────────────────────────────────
+section("clippedMoments");
+{
+  const m = clippedMoments([
+    { offset: 1000, duration: 30, views: 500 },   // mid 1015
+    { offset: 1010, duration: 30, views: 1500 },  // mid 1025 — same moment
+    { offset: 5000, duration: 20, views: 900 },   // mid 5010 — another moment
+    { offset: 9000, duration: 30, views: 3 },     // too few views
+  ]);
+  ok("overlapping clips merge into one moment", m.length === 2, JSON.stringify(m));
+  ok("merged views add up and rank first", m[0].views === 2000 && m[0].clips === 2);
+  ok("moment sits at the view-weighted middle", m[0].t === Math.round((1015 * 500 + 1025 * 1500) / 2000));
+  ok("low-view clips are dropped", !m.some((x) => x.t > 8000));
+  ok("no clips → no moments", clippedMoments([]).length === 0);
 }
 
 // ── isClipRequest / isHype separation ──────────────────────────────────────────

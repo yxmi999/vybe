@@ -11,6 +11,12 @@
  *   --count N    moments asked of the scanner                        default 10
  *   --ai         keep the AI reaction check (needs keys; slow, costs) default off
  *   --label X    save the run as .bench-cache/runs/X.json to compare later
+ *   --clip-split Twitch: the scanner normally gets no viewer clips here (they're
+ *                the answer key). With this it gets every other clip (by time)
+ *                and is scored only on the rest — does knowing some clipped
+ *                moments help find the others?
+ *   --clip-split-control  same split answer key, but no clips given (the
+ *                baseline to compare --clip-split against)
  *   --keywords "a,b"  benchmark a keyword hunt: the scan gets these keywords,
  *                and only clips whose TITLE matches them count as truth
  *                ("BIG WIN" for "win") — what the user asked to find. Pair
@@ -46,6 +52,8 @@ const opt = (name: string, def: string) => {
 };
 const channels = argv.filter((a, i) => !a.startsWith("--") && !(i > 0 && ["--vods", "--count", "--label", "--keywords"].includes(argv[i - 1])));
 const KICK = flag("kick");
+const CLIP_CONTROL = flag("clip-split-control");
+const CLIP_SPLIT = flag("clip-split") || CLIP_CONTROL;
 const VODS_PER_CHANNEL = Number(opt("vods", "2"));
 const COUNT = Number(opt("count", "10"));
 const LABEL = opt("label", "");
@@ -118,7 +126,13 @@ async function twitchCases(login: string): Promise<Case[]> {
     byVod.set(c.vod_id, [...(byVod.get(c.vod_id) ?? []), { offset: c.vod_offset, duration: c.duration, views: c.view_count, title: c.title }]);
   }
   const cases: Case[] = [];
-  for (const [vid, clips] of topVods(byVod)) {
+  const vodList = CLIP_SPLIT
+    ? [...byVod.entries()].filter(([, cs]) => cs.length >= 2 * MIN_CLIPS).sort((a, b) => b[1].length - a[1].length).slice(0, VODS_PER_CHANNEL)
+    : topVods(byVod);
+  for (const [vid, all] of vodList) {
+    const byTime = [...all].sort((a, b) => a.offset - b.offset);
+    const given = CLIP_SPLIT && !CLIP_CONTROL ? byTime.filter((_, i) => i % 2 === 0) : [];
+    const clips = CLIP_SPLIT ? byTime.filter((_, i) => i % 2 === 1) : all;
     const meta = await getVodMeta(vid);
     const dur = meta?.lengthSeconds ?? 0;
     if (!dur) { console.log(`\n${login} ${vid}: VOD unavailable`); continue; }
@@ -139,7 +153,8 @@ async function twitchCases(login: string): Promise<Case[]> {
         };
         const audio = (v: string, d: number, o: { startSec?: number }) =>
           cachedAudio(path.join(CACHE, "audio", `${v}-${Math.round(d)}-${o.startSec ?? 0}.json`), () => scanVodAudioEnergy("twitch", v, d, o));
-        return scanTwitchVodHighlights(vid, dur, COUNT, KEYWORDS, undefined, { chatPages, audio });
+        const viewerClips = async () => given.map((c) => ({ offset: c.offset, duration: c.duration, views: c.views }));
+        return scanTwitchVodHighlights(vid, dur, COUNT, KEYWORDS, undefined, { chatPages, audio, viewerClips });
       },
     });
   }
@@ -259,7 +274,7 @@ async function main() {
 
   if (LABEL) {
     const file = path.join(CACHE, "runs", `${LABEL}.json`);
-    await writeFile(file, JSON.stringify({ label: LABEL, platform: KICK ? "kick" : "twitch", keywords: KEYWORDS, at: new Date().toISOString(), count: COUNT, summary, results }, null, 2));
+    await writeFile(file, JSON.stringify({ label: LABEL, platform: KICK ? "kick" : "twitch", keywords: KEYWORDS, clipSplit: CLIP_SPLIT, at: new Date().toISOString(), count: COUNT, summary, results }, null, 2));
     console.log(`saved ${file}`);
   }
 }

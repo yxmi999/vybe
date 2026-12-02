@@ -48,6 +48,8 @@ type Moment = {
   keywordShouted?: boolean;    // a keyword was SCREAMED (voice spike on the word)
   shoutedKeywords?: string[];
   keywordLoudness?: number;    // dB above the streamer's normal level
+  viewerClips?: number;        // viewers already clipped this moment (Twitch)
+  viewerClipViews?: number;    // …total views on those clips
 };
 
 // Kick only buckets time as day/week/month/all, so its last option reads
@@ -816,6 +818,12 @@ export default function AutoClipperPage() {
                         <span className="text-[9px] font-bold px-1.5 py-0.5 rounded-md bg-white/[0.06] text-white/50">#{m.rank}</span>
                       )}
                       <span className="font-mono text-sm text-white/80 tabular-nums">{hms(m.t)}</span>
+                      {m.viewerClips ? (
+                        <span className="flex items-center gap-1 text-[9px] font-bold px-1.5 py-0.5 rounded-md bg-sky-500/20 text-sky-200 border border-sky-400/30"
+                          title={`Viewers already clipped this moment: ${m.viewerClips} clip${m.viewerClips === 1 ? "" : "s"}, ${(m.viewerClipViews ?? 0).toLocaleString()} views`}>
+                          <Eye size={9} /> Viewers clipped · {fmt(m.viewerClipViews ?? 0)}
+                        </span>
+                      ) : null}
                       {m.clipRequested && (
                         <span className="flex items-center gap-1 text-[9px] font-bold px-1.5 py-0.5 rounded-md bg-violet-500/20 text-violet-200 border border-violet-400/30"
                           title="Chat asked to clip this moment (!clip / “clip it”)">
