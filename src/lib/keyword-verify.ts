@@ -52,6 +52,9 @@ export type KeywordVerifyOpts = {
   // The stream's typical loud level (median of the whole-VOD audio scan, dB):
   // lets a scream that fills the whole clip still read as a scream.
   streamBaselineDb?: number | null;
+  // Epoch ms: no new check starts after this (tagKeywordMatches), so a scan
+  // stays inside its route's time limit. Unchecked moments stay untagged.
+  deadline?: number;
 };
 
 /**
@@ -179,7 +182,7 @@ export async function tagKeywordMatches<T extends { t: number }>(
   let next = 0;
   await Promise.all(
     Array.from({ length: Math.min(concurrency, moments.length) }, async () => {
-      while (next < moments.length) {
+      while (next < moments.length && !(opts.deadline != null && Date.now() > opts.deadline)) {
         const i = next++;
         const result = await verifyKeywordsInSection(platform, ref, moments[i].t, keywords, opts);
         tagged[i] = {
@@ -191,7 +194,7 @@ export async function tagKeywordMatches<T extends { t: number }>(
       }
     }),
   );
-  return tagged;
+  return moments.map((m, i) => tagged[i] ?? m);
 }
 
 /**

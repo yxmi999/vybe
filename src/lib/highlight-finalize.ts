@@ -1,13 +1,33 @@
 // The last step of a Twitch/Kick VOD scan, shared so both platforms rank the
-// same way. Without keywords: the top moments get the AI reaction check.
-// With keywords: a bigger pool of candidates (chat spikes, keyword chat and
-// loud audio) is listened to first — was a keyword said, and was it SCREAMED?
-// — then the best `want` survive and get the reaction check.
+// same way. With keywords: a bigger pool of candidates (chat spikes, keyword
+// chat and loud audio) is listened to first — was a keyword said, and was it
+// SCREAMED? — then the best `want` survive. The AI reaction check on the
+// shortlist is off unless REACTION_CHECK=on (see reactionCheckEnabled).
 import { resortShortlist } from "./chat-highlights";
 import { tagKeywordMatches } from "./keyword-verify";
 import { tagReactions } from "./reaction-verify";
 import type { VodPlatform } from "./vod-extract";
 import type { HighlightMoment } from "./twitch-highlights";
+
+/**
+ * How far into a scan (ms) the AI checks may still START a new item. Each
+ * check cuts a VOD section and calls a model (up to ~40s), and keyword hunts
+ * run up to 16 of them after 2-3 min of chat/audio scanning — so past this
+ * point the remaining moments keep their chat/audio ranking instead of the
+ * scan overrunning the 300s route limit.
+ */
+export const FINALIZE_START_BY_MS = 245_000;
+
+/**
+ * The AI reaction check (laugh / cheer / gasp on each shortlisted moment) is
+ * OFF by default. Benchmarked on 14 Twitch VODs (scripts/bench-detection.ts
+ * --ai): it cost 46-84s and API credits per scan, confirmed only 16 of 112
+ * moments, and no way of ranking by its verdict changed which moments users
+ * got. Set REACTION_CHECK=on to turn it back on.
+ */
+export function reactionCheckEnabled(): boolean {
+  return /^(on|1|true)$/i.test(process.env.REACTION_CHECK ?? "");
+}
 
 /** Candidates listened to for keywords per scan (each is a ~20s cut + transcription). */
 export const VOICE_POOL = 16;
@@ -24,14 +44,16 @@ export async function finalizeHighlights(
   want: number,
   keywords: string[],
   streamBaselineDb?: number | null,
+  // Epoch ms after which no new AI check starts (see FINALIZE_START_BY_MS).
+  deadline?: number,
 ): Promise<HighlightMoment[]> {
   let top = pool;
   if (keywords.length > 0 && ref) {
-    const tagged = await tagKeywordMatches(platform, ref, pool, keywords, 4, { streamBaselineDb });
+    const tagged = await tagKeywordMatches(platform, ref, pool, keywords, 4, { streamBaselineDb, deadline });
     top = resortShortlist(tagged);
   }
   top = top.slice(0, want);
-  const reacted = ref ? await tagReactions(platform, ref, top) : top;
+  const reacted = ref && reactionCheckEnabled() ? await tagReactions(platform, ref, top, 3, deadline) : top;
   const combined = top.map((m, i) => ({ ...m, ...reacted[i] }));
   return resortShortlist(combined).map((m, idx) => ({ ...m, rank: idx + 1 }));
 }

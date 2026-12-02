@@ -48,3 +48,6 @@ yarn-error.log*
 next-env.d.ts
 
 .vercel
+
+# clip-finding benchmark cache (scripts/bench-detection.ts)
+/.bench-cache/

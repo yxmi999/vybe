@@ -25,8 +25,15 @@ import {
   pickTopSpaced,
   resortShortlist,
   REACTION_BOOST,
+  isShouted,
+  shoutShare,
+  pageRate,
+  areaScore,
+  clippedMoments,
 } from "../src/lib/chat-highlights";
 import { snapToSilence } from "../src/lib/silence";
+import { tagKeywordMatches } from "../src/lib/keyword-verify";
+import { tagReactions } from "../src/lib/reaction-verify";
 import { refineBoxToEdges, detectContentRows } from "../src/lib/facecam";
 import { panelForFacecam, panelForGameplay, splitCropRect, SPLIT_LAYOUTS } from "../src/lib/clip-filters";
 import { chunkSubtitle } from "../src/lib/clip-render";
@@ -97,6 +104,56 @@ ok("monotonic in hype", fuse(10, 1.5, 0.8) > fuse(10, 1.5, 0.2));
 ok("clip-request boost defaults off (back-compat)", fuse(10, 1, 0) === 10);
 ok("clip requests multiply the score", fuse(10, 1, 0, 0.5) === 25);
 ok("monotonic in clip-request share", fuse(10, 1, 0.2, 0.6) > fuse(10, 1, 0.2, 0.1));
+
+// ── Area scoring ───────────────────────────────────────────────────────────────
+section("area scoring");
+{
+  ok("shouted: caps line", isShouted("NO WAY"));
+  ok("shouted: needs letters", !isShouted("!!!") && !isShouted("100"));
+  ok("shouted: too short", !isShouted("W"));
+  ok("not shouted: mixed case", !isShouted("No way"));
+  ok("shoutShare of empty page is 0", shoutShare([]) === 0);
+  const page = (n: number, span: number, text = "hi", authors = n) =>
+    Array.from({ length: n }, (_, i) => ({ offset: 100 + (span * i) / Math.max(1, n - 1), text, author: `u${i % authors}` }));
+  ok("pageRate: 50 msgs over 5s = 10/s", approx(pageRate(page(50, 5)), 10));
+  ok("pageRate: span floored at 1s", pageRate(page(10, 0)) === 10);
+  ok("pageRate: empty page = 0", pageRate([]) === 0);
+  const A = (p: ReturnType<typeof page>) => ({ rate: pageRate(p), msgs: p });
+  ok("areaScore: no pages = 0", areaScore([A([]), A([])], 1) === 0);
+  const fast = areaScore([A(page(50, 5)), A(page(50, 5))], 2);
+  const burst = areaScore([A(page(50, 5)), A(page(50, 50))], 2);
+  ok("sustained fast chat beats a one-page burst", fast > burst, `${fast} vs ${burst}`);
+  ok("many chatters beat a few spammers", areaScore([A(page(50, 5))], 2) > areaScore([A(page(50, 5, "hi", 3))], 2));
+  ok("shouting lifts the score", areaScore([A(page(50, 5, "LETS GO"))], 2) > areaScore([A(page(50, 5, "lets go"))], 2));
+  ok("score is relative to the VOD's normal rate", approx(areaScore([A(page(50, 5))], 2), 2 * areaScore([A(page(50, 5))], 4)));
+}
+
+// ── Viewer clips → moments ─────────────────────────────────────────────────────
+section("clippedMoments");
+{
+  const m = clippedMoments([
+    { offset: 1000, duration: 30, views: 500 },   // mid 1015
+    { offset: 1010, duration: 30, views: 1500 },  // mid 1025 — same moment
+    { offset: 5000, duration: 20, views: 900 },   // mid 5010 — another moment
+    { offset: 9000, duration: 30, views: 3 },     // too few views
+  ]);
+  ok("overlapping clips merge into one moment", m.length === 2, JSON.stringify(m));
+  ok("merged views add up and rank first", m[0].views === 2000 && m[0].clips === 2);
+  ok("moment sits at the view-weighted middle", m[0].t === Math.round((1015 * 500 + 1025 * 1500) / 2000));
+  ok("low-view clips are dropped", !m.some((x) => x.t > 8000));
+  ok("no clips → no moments", clippedMoments([]).length === 0);
+}
+
+// ── AI-check deadline ──────────────────────────────────────────────────────────
+section("AI checks respect the scan deadline");
+async function deadlineTests() {
+  const moments = [{ t: 100, score: 5 }, { t: 900, score: 3 }];
+  const past = Date.now() - 1;
+  const kw = await tagKeywordMatches("twitch", "0", moments, ["win"], 3, { deadline: past });
+  ok("keyword check: nothing starts past the deadline", kw.length === 2 && kw.every((m, i) => m === moments[i]));
+  const rx = await tagReactions("twitch", "0", moments, 3, past);
+  ok("reaction check: nothing starts past the deadline", rx.length === 2 && rx.every((m) => !("reactionKind" in m)));
+}
 
 // ── isClipRequest / isHype separation ──────────────────────────────────────────
 section("isClipRequest");
@@ -374,6 +431,9 @@ section("chunkSubtitle (classic subtitles never overflow)");
   ok("no word timings → proportional split", noWords.length > 1 && Math.abs(noWords[noWords.length - 1].end - 6) < 1e-9);
 }
 
-// ── summary ────────────────────────────────────────────────────────────────────
-console.log(`\n${failed === 0 ? "✓ all passed" : "✗ failures"}: ${passed} passed, ${failed} failed`);
-process.exit(failed === 0 ? 0 : 1);
+// ── summary (after the async checks) ───────────────────────────────────────────
+deadlineTests().catch((err) => ok("deadline tests ran", false, String(err))).finally(() => {
+  console.log(`
+${failed === 0 ? "✓ all passed" : "✗ failures"}: ${passed} passed, ${failed} failed`);
+  process.exit(failed === 0 ? 0 : 1);
+});

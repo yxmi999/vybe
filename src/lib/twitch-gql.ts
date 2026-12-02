@@ -279,6 +279,7 @@ type CommentsPage = {
             message?: { fragments?: { text?: string }[] };
           };
         }[];
+        pageInfo?: { hasNextPage?: boolean; hasPreviousPage?: boolean };
       } | null;
     } | null;
   };
@@ -297,8 +298,14 @@ function commentsOp(videoId: string, offsetSec: number) {
 }
 
 function parseCommentsPage(page: CommentsPage): ChatSample[] | null {
-  const edges = page.data?.video?.comments?.edges;
+  const comments = page.data?.video?.comments;
+  const edges = comments?.edges;
   if (!edges) return null;
+  // The query returns the comments AFTER the offset, so a real quiet stretch
+  // still comes back with later messages. An empty page with no neighbours
+  // either way is Twitch throttling a burst of requests, not dead chat:
+  // report it as a failed fetch so the caller backs off and retries.
+  if (edges.length === 0 && !comments?.pageInfo?.hasNextPage && !comments?.pageInfo?.hasPreviousPage) return null;
   return edges
     .map((e) => e.node)
     .filter((n): n is NonNullable<typeof n> => !!n)
@@ -327,6 +334,7 @@ type VideoMetaQuery = {
       title?: string;
       lengthSeconds?: number;
       previewThumbnailURL?: string;
+      createdAt?: string;
       owner?: { displayName?: string; login?: string };
     } | null;
   };
@@ -356,10 +364,28 @@ export async function getVodMeta(videoId: string) {
   const res = await twitchGql<VideoMetaQuery>({
     query: `{
       video(id: ${JSON.stringify(videoId)}) {
-        title lengthSeconds previewThumbnailURL(width: 640, height: 360)
+        title lengthSeconds previewThumbnailURL(width: 640, height: 360) createdAt
         owner { displayName login }
       }
     }`,
   });
   return res.data?.video ?? null;
+}
+
+export type VodClip = { offset: number; duration: number; views: number };
+
+/**
+ * Viewer-made clips cut from one VOD: where each sits in it and its views.
+ * Twitch lists clips per channel and period, so this reads the channel's top
+ * 100 for the period the VOD falls in and keeps the ones from this VOD.
+ */
+export async function getVodClips(videoId: string): Promise<VodClip[]> {
+  const meta = await getVodMeta(videoId);
+  const login = meta?.owner?.login;
+  if (!login) return [];
+  const ageDays = meta.createdAt ? (Date.now() - Date.parse(meta.createdAt)) / 86_400_000 : 30;
+  const top = await getTopClips(login, ageDays <= 6 ? 7 : ageDays <= 29 ? 30 : 365, 100);
+  return (top?.clips ?? [])
+    .filter((c) => c.vod_id === videoId && c.vod_offset != null)
+    .map((c) => ({ offset: c.vod_offset!, duration: c.duration, views: c.view_count }));
 }

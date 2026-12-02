@@ -322,5 +322,88 @@ export function unionTimes(primary: number[], extra: number[], window: number): 
   return out;
 }
 
+// ── Area scoring ─────────────────────────────────────────────────────────────
+// Benchmarked against viewer-made Twitch clips (scripts/bench-detection.ts):
+// among a VOD's busiest stretches, the ones viewers clip are the ones where
+// chat stays fast for a while (not one 4-second snapshot), from MANY different
+// chatters, writing in caps. Hype emotes, copy-pasta and stream loudness did
+// not separate clipped stretches from unclipped ones, so they're left out.
+
+/** Half-width (s) of the stretch of chat an area is judged on. */
+export const AREA_RADIUS_SEC = 60;
+
+/** Shouted message: 3+ characters, has letters, all caps ("NO WAY", "LETS GOOO"). */
+export function isShouted(text: string): boolean {
+  const t = text.trim();
+  return t.length >= 3 && /[A-Z]/.test(t) && t === t.toUpperCase();
+}
+
+/** Share of a page's messages that are shouted. */
+export function shoutShare(page: { text: string }[]): number {
+  return page.length ? page.filter((m) => isShouted(m.text)).length / page.length : 0;
+}
+
+/** Messages per second of one replay page (span floored at 1s). */
+export function pageRate(page: { offset: number }[]): number {
+  if (page.length === 0) return 0;
+  return page.length / Math.max(1, page[page.length - 1].offset - page[0].offset);
+}
+
+/**
+ * How clip-worthy a stretch of chat is: its mean message rate (relative to
+ * the VOD's typical rate) × the share of distinct chatters × (1 + the share
+ * of shouted messages). `pages` are the chat samples read inside it, each with
+ * its message rate (msgs/s) — Twitch pages via pageRate, Kick's fixed 5s
+ * windows as count / 5.
+ */
+export function areaScore(pages: { rate: number; msgs: { text: string; author?: string }[] }[], baseRate: number): number {
+  const live = pages.filter((p) => p.msgs.length > 0);
+  if (live.length === 0) return 0;
+  const meanRate = live.reduce((s, p) => s + p.rate, 0) / live.length;
+  const msgs = live.flatMap((p) => p.msgs);
+  const shouted = msgs.filter((m) => isShouted(m.text)).length / msgs.length;
+  const authors = msgs.map((m) => m.author).filter((a): a is string => !!a);
+  const distinct = authors.length ? new Set(authors).size / authors.length : 1;
+  return (meanRate / Math.max(baseRate, 0.01)) * distinct * (1 + shouted);
+}
+
+// ── Viewer clips ─────────────────────────────────────────────────────────────
+// A clip a viewer already cut from the VOD is the most direct evidence of a
+// moment worth clipping. Several viewers often clip the same moment, so
+// overlapping clips are one moment and their views add up.
+
+/** Clips with fewer views than this are noise (test clips, a viewer's friend). */
+export const MIN_VIEWER_CLIP_VIEWS = 10;
+
+export type ClippedMoment = { t: number; views: number; clips: number };
+
+/**
+ * Group viewer clips into moments: clips whose middles are within `mergeSec`
+ * of a group's first clip join it. A moment sits at the view-weighted middle
+ * of its clips. Best (most viewed) first.
+ */
+export function clippedMoments(
+  clips: { offset: number; duration: number; views: number }[],
+  mergeSec = 60,
+  minViews = MIN_VIEWER_CLIP_VIEWS,
+): ClippedMoment[] {
+  const mids = clips
+    .filter((c) => c.views >= minViews)
+    .map((c) => ({ mid: c.offset + c.duration / 2, views: c.views }))
+    .sort((a, b) => a.mid - b.mid);
+  const groups: { anchor: number; items: typeof mids }[] = [];
+  for (const m of mids) {
+    const g = groups[groups.length - 1];
+    if (g && m.mid - g.anchor <= mergeSec) g.items.push(m);
+    else groups.push({ anchor: m.mid, items: [m] });
+  }
+  return groups
+    .map(({ items }) => {
+      const views = items.reduce((s, x) => s + x.views, 0);
+      return { t: Math.round(items.reduce((s, x) => s + x.mid * x.views, 0) / views), views, clips: items.length };
+    })
+    .sort((a, b) => b.views - a.views);
+}
+
 /** Ranking score for the shortlist: a chat keyword mention is a strong, explicit vote. */
 export const KEYWORD_HIT_BOOST = 3;
