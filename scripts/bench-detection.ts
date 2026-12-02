@@ -79,11 +79,11 @@ async function readJson<T>(file: string): Promise<T | null> {
 type Clip = { offset: number; duration: number; views: number; title: string };
 /** A VOD to scan, with its clips and a scan function. */
 type Case = { channel: string; vodId: string; durationSec: number; clips: Clip[]; scan: () => Promise<ScanOut> };
-type ScanOut = { ok: true; moments: { t: number }[] } | { ok: false; error: string };
+type ScanOut = { ok: true; moments: { t: number; reactionConfirmed?: boolean; reactionKind?: string; reactionIntensity?: number }[] } | { ok: false; error: string };
 type VodResult = {
   login: string; vodId: string; durationSec: number; clips: number;
   recall: number; wRecall: number; precision: number; hit3: boolean;
-  picks: { t: number; hit: boolean }[];
+  picks: { t: number; hit: boolean; reaction?: string; intensity?: number; confirmed?: boolean }[];
   missed: { offset: number; views: number; title: string }[];
 };
 
@@ -245,7 +245,10 @@ async function main() {
       const inClip = (t: number, k: Clip) => t >= k.offset - SLACK_BEFORE && t <= k.offset + k.duration + SLACK_AFTER;
       const truth = [...c.clips].sort((a, b) => b.views - a.views).slice(0, 10);
       const found = truth.filter((k) => r.moments.some((m) => inClip(m.t, k)));
-      const picks = r.moments.map((m) => ({ t: m.t, hit: c.clips.some((k) => inClip(m.t, k)) }));
+      const picks = r.moments.map((m) => ({
+        t: m.t, hit: c.clips.some((k) => inClip(m.t, k)),
+        ...(m.reactionKind ? { reaction: m.reactionKind, intensity: m.reactionIntensity, confirmed: m.reactionConfirmed } : {}),
+      }));
       const views = truth.reduce((s, k) => s + k.views, 0) || 1;
       const res: VodResult = {
         login: c.channel, vodId: c.vodId, durationSec: c.durationSec, clips: c.clips.length,
