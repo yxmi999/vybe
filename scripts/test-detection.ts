@@ -25,6 +25,10 @@ import {
   pickTopSpaced,
   resortShortlist,
   REACTION_BOOST,
+  isShouted,
+  shoutShare,
+  pageRate,
+  areaScore,
 } from "../src/lib/chat-highlights";
 import { snapToSilence } from "../src/lib/silence";
 import { refineBoxToEdges, detectContentRows } from "../src/lib/facecam";
@@ -97,6 +101,28 @@ ok("monotonic in hype", fuse(10, 1.5, 0.8) > fuse(10, 1.5, 0.2));
 ok("clip-request boost defaults off (back-compat)", fuse(10, 1, 0) === 10);
 ok("clip requests multiply the score", fuse(10, 1, 0, 0.5) === 25);
 ok("monotonic in clip-request share", fuse(10, 1, 0.2, 0.6) > fuse(10, 1, 0.2, 0.1));
+
+// ── Area scoring ───────────────────────────────────────────────────────────────
+section("area scoring");
+{
+  ok("shouted: caps line", isShouted("NO WAY"));
+  ok("shouted: needs letters", !isShouted("!!!") && !isShouted("100"));
+  ok("shouted: too short", !isShouted("W"));
+  ok("not shouted: mixed case", !isShouted("No way"));
+  ok("shoutShare of empty page is 0", shoutShare([]) === 0);
+  const page = (n: number, span: number, text = "hi", authors = n) =>
+    Array.from({ length: n }, (_, i) => ({ offset: 100 + (span * i) / Math.max(1, n - 1), text, author: `u${i % authors}` }));
+  ok("pageRate: 50 msgs over 5s = 10/s", approx(pageRate(page(50, 5)), 10));
+  ok("pageRate: span floored at 1s", pageRate(page(10, 0)) === 10);
+  ok("pageRate: empty page = 0", pageRate([]) === 0);
+  ok("areaScore: no pages = 0", areaScore([[], []], 1) === 0);
+  const fast = areaScore([page(50, 5), page(50, 5)], 2);
+  const burst = areaScore([page(50, 5), page(50, 50)], 2);
+  ok("sustained fast chat beats a one-page burst", fast > burst, `${fast} vs ${burst}`);
+  ok("many chatters beat a few spammers", areaScore([page(50, 5)], 2) > areaScore([page(50, 5, "hi", 3)], 2));
+  ok("shouting lifts the score", areaScore([page(50, 5, "LETS GO")], 2) > areaScore([page(50, 5, "lets go")], 2));
+  ok("score is relative to the VOD's normal rate", approx(areaScore([page(50, 5)], 2), 2 * areaScore([page(50, 5)], 4)));
+}
 
 // ── isClipRequest / isHype separation ──────────────────────────────────────────
 section("isClipRequest");

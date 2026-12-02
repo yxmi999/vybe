@@ -16,11 +16,11 @@
 // chat-only one) can still surface — see mergeCandidateTimes/fuse below.
 import { getChatPages, type ChatSample } from "./twitch-gql";
 import {
-  isHype, isClipRequest, matchesKeywords, cleanMessage, smooth, pickPeaks, pMap, sharpnessFactor, median, fuse,
+  isHype, isClipRequest, matchesKeywords, cleanMessage, smooth, pickPeaks, median,
   uniqueChatterFactor, HYPE_WEIGHT, CLIP_REQUEST_WEIGHT, KEYWORD_WEIGHT,
-  percentile, normalize01, nearestIndex, mergeCandidateTimes, pickTopSpaced,
-  keywordPeakTimes, unionTimes, whichKeywords, KEYWORD_HIT_BOOST,
-  AUDIO_SIGNAL_WEIGHT, AUDIO_MERGE_WINDOW_SEC,
+  normalize01, nearestIndex, pickTopSpaced,
+  keywordPeakTimes, unionTimes, whichKeywords, KEYWORD_HIT_BOOST, AUDIO_MERGE_WINDOW_SEC,
+  areaScore, pageRate, shoutShare, AREA_RADIUS_SEC,
 } from "./chat-highlights";
 import { finalizeHighlights, poolSize, streamBaseline } from "./highlight-finalize";
 import { scanVodAudioEnergy, type LoudnessScan } from "./audio-signal";
@@ -125,8 +125,11 @@ export type ScanDeps = {
 // share one cooldown that grows while Twitch keeps throttling and shrinks
 // once it stops. The coarse pass runs alongside the ~2-3 min audio scan, so
 // pacing it inside this budget doesn't make a scan slower.
-const CHAT_BUDGET_MS = 150_000;
-const PROBE_BUDGET_MS = 30_000;
+const CHAT_BUDGET_MS = 130_000;
+const DENSE_BUDGET_MS = 50_000;
+// Areas shortlisted from the coarse grid for a dense read (≈180 extra pages).
+const AREAS = 30;
+const DENSE_STEPS = [-60, -40, -20, 20, 40, 60];
 const COOLDOWN_MIN_MS = 1_000;
 const COOLDOWN_MAX_MS = 20_000;
 
@@ -264,108 +267,87 @@ export async function scanTwitchVodHighlights(
 
   // The VOD's normal chat level — the floor a spike is measured against.
   // (Samples that never loaded aren't "quiet" — leave them out.)
+  const loaded = samples.flatMap((s) => (s ? [s] : []));
   const baselineMsgsPer5 = median(scored.filter((_, i) => samples[i] !== null).map((x) => x.msgsPer5));
-  // This VOD's own "typical strong chat moment" scale — used to weigh the
-  // audio contribution proportionally instead of a fixed magic number.
-  const chatReferenceScale = percentile(scored.map((x) => x.score).filter((s) => s > 0), 90);
+  const baseRate = median(loaded.map(pageRate));
 
-  // ── Pick local maxima from chat, independently from audio, and merge ──
-  const smoothed = smooth(scored.map((x) => x.score));
+  // ── Pass 1: shortlist areas from the coarse grid. Each sample is scored the
+  // way a whole area is (rate × distinct chatters × shouting), smoothed so a
+  // lone noisy page doesn't win. ──
+  const coarse = smooth(samples.map((s, i) =>
+    s ? areaScore([s], baseRate) * (1 + scored[i].keywordRatio * 4) : 0));
   // Live windows are short — allow closer peaks (still never overlapping clips).
   const minGap = shortWindow ? 90 : Math.max(180, step * 2);
-  const chatPeakIdx = pickPeaks(smoothed, offsets, minGap, want * 2);
-  // Plus the windows where chat names the user's keywords most — considered
-  // even when chat isn't unusually fast there.
-  const chatTimes = unionTimes(
-    chatPeakIdx.map((i) => offsets[i]),
-    keywords.length ? keywordPeakTimes(scored, offsets, minGap, want * 2) : [],
-    AUDIO_MERGE_WINDOW_SEC,
-  );
-
-  let audioTimes: number[] = [];
-  if (audio) {
-    const audioMinGap = Math.max(180, audioScan!.windowSec * 10);
-    // Keyword hunts look at more loud moments: a screamed keyword is a voice spike.
-    audioTimes = pickPeaks(audio.smoothed, audio.offsets, audioMinGap, keywords.length ? Math.max(want * 2, 16) : want * 2).map((i) => audio.offsets[i]);
-  }
-  const merged = mergeCandidateTimes(chatTimes, audioTimes, AUDIO_MERGE_WINDOW_SEC);
-
-  // ── Refine: probe halfway between grid points around each chat-driven
-  // candidate; audio-only candidates get one direct chat probe at their exact
-  // time so they still carry real msgsPer5/hype/clip fields. ──
-  const probeOffsets = [...new Set(merged.flatMap((c) => c.fromChat
-    ? [c.t - Math.round(step / 2), c.t + Math.round(step / 2)].filter((p) => p >= from && p < to - 10)
-    : [Math.round(c.t)]))];
-  const probePages = probeOffsets.length ? await samplePages(vid, probeOffsets, fetchPages, PROBE_BUDGET_MS) : [];
-  const probeMap = new Map(probeOffsets.map((t, j) => [t, probePages[j]]));
-
-  const refined = await pMap(merged, async (c) => {
-    let t: number, page: ChatSample[], sc: PageScore;
-    if (c.fromChat) {
-      const gridIdx = nearestIndex(offsets, c.t);
-      let best = { t: offsets[gridIdx], page: samples[gridIdx] ?? [], ...scored[gridIdx] };
-      for (const p of [best.t - Math.round(step / 2), best.t + Math.round(step / 2)]) {
-        const pg = probeMap.get(p);
-        if (pg) {
-          const s = scorePage(pg, keywords);
-          if (s.score > best.score) best = { t: p, page: pg, ...s };
-        }
-      }
-      t = best.t; page = best.page; sc = best;
-    } else {
-      t = Math.round(c.t);
-      page = probeMap.get(t) ?? [];
-      sc = scorePage(page, keywords);
+  let areaTimes = pickPeaks(coarse, offsets, AREA_RADIUS_SEC * 2, AREAS).map((i) => offsets[i]);
+  if (keywords.length) {
+    // Plus where chat names the user's keywords most, and the loudest moments
+    // (a screamed keyword is a voice spike) — the transcript check sorts them out.
+    areaTimes = unionTimes(areaTimes, keywordPeakTimes(scored, offsets, minGap, want * 2), AUDIO_MERGE_WINDOW_SEC);
+    if (audio) {
+      const audioMinGap = Math.max(180, audioScan!.windowSec * 10);
+      const loud = pickPeaks(audio.smoothed, audio.offsets, audioMinGap, Math.max(want * 2, 16)).map((i) => Math.round(audio.offsets[i]));
+      areaTimes = unionTimes(areaTimes, loud, AUDIO_MERGE_WINDOW_SEC);
     }
+  }
+  // (Without keywords, audio doesn't pick or boost moments on a VOD with live
+  // chat: loudness didn't predict what viewers clip, and loud-but-unclipped
+  // stretches crowded out real moments.)
 
-    const chatIdx = nearestIndex(offsets, t);
+  // ── Pass 2: read chat densely across each area (every 20s over ±60s). One
+  // 4-second page is a noisy read; the whole stretch is what separates a
+  // moment viewers clip from a merely busy minute. ──
+  const pageAt = new Map<number, ChatSample[]>();
+  offsets.forEach((o, i) => { if (samples[i]) pageAt.set(o, samples[i]!); });
+  const denseOffsets = [...new Set(areaTimes.flatMap((t) => DENSE_STEPS.map((d) => Math.round(t + d))))]
+    .filter((o) => o >= from && o < to - 10 && ![...pageAt.keys()].some((k) => Math.abs(k - o) < step / 4));
+  const densePages = denseOffsets.length ? await samplePages(vid, denseOffsets, fetchPages, DENSE_BUDGET_MS) : [];
+  denseOffsets.forEach((o, j) => { if (densePages[j]) pageAt.set(o, densePages[j]!); });
+  const allPages = [...pageAt.entries()].sort((a, b) => a[0] - b[0]);
+
+  const areas = areaTimes.map((center) => {
+    const inArea = allPages.filter(([o]) => Math.abs(o - center) <= AREA_RADIUS_SEC);
+    const pages = inArea.map(([, p]) => p);
+    // The moment is where chat peaks inside the area.
+    const [t, page] = inArea.reduce<[number, ChatSample[]]>(
+      (best, cur) => (pageRate(cur[1]) * (1 + shoutShare(cur[1])) > pageRate(best[1]) * (1 + shoutShare(best[1])) ? cur : best),
+      [center, []],
+    );
+    const sc = scorePage(pages.flat(), keywords);
     const audioIdx = audio ? nearestIndex(audio.offsets, t) : -1;
-    const audioTerm = audio && audioIdx >= 0 ? AUDIO_SIGNAL_WEIGHT * audio.norm[audioIdx] * chatReferenceScale : 0;
-    const sharpness = audio && audioIdx >= 0
-      ? Math.max(sharpnessFactor(smoothed, chatIdx), sharpnessFactor(audio.smoothed, audioIdx))
-      : sharpnessFactor(smoothed, chatIdx);
-    // Fuse the combined base signal with quality signals: how sharply this
-    // point spikes above its neighbours, how much of the chat is actual hype
-    // (not just fast), whether chat explicitly asked to clip it, and whether
-    // chat mentioned a requested keyword. fuse() itself is unchanged — only
-    // its first argument now folds in the audio contribution, so when audio
-    // is unavailable (audioTerm === 0 for every candidate) the result is
-    // identical to chat-only scoring.
-    const base = sc.score + audioTerm;
-    const fused = fuse(base, sharpness, sc.hypeRatio, sc.clipRatio, sc.keywordRatio);
+    const audioLevel = audioIdx >= 0 ? Math.round(audio!.norm[audioIdx] * 100) : undefined;
+    const value = areaScore(pages, baseRate) * (1 + sc.clipRatio * 3) * (1 + sc.keywordRatio * 4);
     return {
-      t, page, ...sc, fused,
-      audioLevel: audioIdx >= 0 ? Math.round(audio!.norm[audioIdx] * 100) : undefined,
-      audioSpike: c.fromAudio && !c.fromChat,
+      t, page, value, audioLevel,
+      msgsPer5: Math.round(pageRate(page) * 5),
+      clipRequested: sc.clipRequested, keywordHit: sc.keywordHit,
+      chatKeywords: keywords.length ? [...new Set(pages.flat().flatMap((x) => whichKeywords(x.text, keywords)))] : undefined,
     };
-  }, CONCURRENCY);
+  }).filter((a) => a.page.length > 0);
 
-  // Re-space across the merged union — chat-only and audio-only peaks were
-  // each spaced within their own channel but not against each other.
   // A chat keyword mention is an explicit "this is what I want" — weigh it in.
   // With keywords, loud moments get a lift too (screams are voice spikes), and
   // a bigger pool goes on to the listen-for-keywords step.
   const spaced = pickTopSpaced(
-    refined,
-    (c) => c.fused * (c.keywordHit ? KEYWORD_HIT_BOOST : 1) * (keywords.length ? 1 + (c.audioLevel ?? 0) / 100 : 1),
+    areas,
+    (a) => a.value * (a.keywordHit ? KEYWORD_HIT_BOOST : 1) * (keywords.length ? 1 + (a.audioLevel ?? 0) / 100 : 1),
     minGap, poolSize(want, keywords),
   );
+  const top = Math.max(...spaced.map((a) => a.value), 1e-9);
 
   const moments: HighlightMoment[] = spaced
-    .sort((a, b) => b.fused - a.fused)
+    .sort((a, b) => b.value - a.value)
     .map((m, idx) => ({
       rank: idx + 1,
       t: m.t,
-      score: Math.round(m.fused),
+      score: Math.round((m.value / top) * 100),
       msgsPer5: m.msgsPer5,
       // Keyword messages first, so the card shows why it matched.
       sampleMessages: [...new Set([...m.page].sort((a, b) => Number(whichKeywords(b.text, keywords).length > 0) - Number(whichKeywords(a.text, keywords).length > 0))
         .map((x) => cleanMessage(x.text)).filter(Boolean))].slice(0, 3),
-      chatKeywords: keywords.length ? [...new Set(m.page.flatMap((x) => whichKeywords(x.text, keywords)))] : undefined,
+      chatKeywords: m.chatKeywords,
       clipRequested: m.clipRequested,
       keywordHit: m.keywordHit,
       audioLevel: m.audioLevel,
-      audioSpike: m.audioSpike,
     }));
 
   return finalizeShortlist(vid, moments, want, keywords, offsets.length, step, baselineMsgsPer5, streamBaseline(audioScan?.levels));

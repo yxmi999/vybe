@@ -322,5 +322,48 @@ export function unionTimes(primary: number[], extra: number[], window: number): 
   return out;
 }
 
+// ── Area scoring ─────────────────────────────────────────────────────────────
+// Benchmarked against viewer-made Twitch clips (scripts/bench-detection.ts):
+// among a VOD's busiest stretches, the ones viewers clip are the ones where
+// chat stays fast for a while (not one 4-second snapshot), from MANY different
+// chatters, writing in caps. Hype emotes, copy-pasta and stream loudness did
+// not separate clipped stretches from unclipped ones, so they're left out.
+
+/** Half-width (s) of the stretch of chat an area is judged on. */
+export const AREA_RADIUS_SEC = 60;
+
+/** Shouted message: 3+ characters, has letters, all caps ("NO WAY", "LETS GOOO"). */
+export function isShouted(text: string): boolean {
+  const t = text.trim();
+  return t.length >= 3 && /[A-Z]/.test(t) && t === t.toUpperCase();
+}
+
+/** Share of a page's messages that are shouted. */
+export function shoutShare(page: { text: string }[]): number {
+  return page.length ? page.filter((m) => isShouted(m.text)).length / page.length : 0;
+}
+
+/** Messages per second of one replay page (span floored at 1s). */
+export function pageRate(page: { offset: number }[]): number {
+  if (page.length === 0) return 0;
+  return page.length / Math.max(1, page[page.length - 1].offset - page[0].offset);
+}
+
+/**
+ * How clip-worthy a stretch of chat is: its mean message rate (relative to
+ * the VOD's typical rate) × the share of distinct chatters × (1 + the share
+ * of shouted messages). `pages` are the replay pages sampled inside it.
+ */
+export function areaScore(pages: { offset: number; text: string; author?: string }[][], baseRate: number): number {
+  const live = pages.filter((p) => p.length > 0);
+  if (live.length === 0) return 0;
+  const meanRate = live.reduce((s, p) => s + pageRate(p), 0) / live.length;
+  const msgs = live.flat();
+  const shouted = msgs.filter((m) => isShouted(m.text)).length / msgs.length;
+  const authors = msgs.map((m) => m.author).filter((a): a is string => !!a);
+  const distinct = authors.length ? new Set(authors).size / authors.length : 1;
+  return (meanRate / Math.max(baseRate, 0.01)) * distinct * (1 + shouted);
+}
+
 /** Ranking score for the shortlist: a chat keyword mention is a strong, explicit vote. */
 export const KEYWORD_HIT_BOOST = 3;
