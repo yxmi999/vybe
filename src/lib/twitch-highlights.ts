@@ -109,16 +109,62 @@ function scorePage(page: ChatSample[], keywords: string[] = []): PageScore {
   };
 }
 
-/** Sample chat pages at many offsets, batched; null = that sample failed. */
-async function samplePages(videoId: string, offsets: number[]): Promise<(ChatSample[] | null)[]> {
-  const chunks: number[][] = [];
-  for (let i = 0; i < offsets.length; i += BATCH) chunks.push(offsets.slice(i, i + BATCH));
-  const results = await pMap(
-    chunks,
-    (chunk) => getChatPages(videoId, chunk).catch(() => chunk.map(() => null)),
-    CONCURRENCY,
-  );
-  return results.flat();
+/**
+ * Network seams, injectable so the detection benchmark (scripts/bench-detection.ts)
+ * can replay cached chat/audio instead of refetching on every tuning run.
+ */
+export type ScanDeps = {
+  chatPages?: (videoId: string, offsets: number[]) => Promise<(ChatSample[] | null)[]>;
+  audio?: (videoId: string, durationSec: number, opts: { startSec?: number }) => Promise<LoudnessScan | null>;
+};
+
+// Twitch throttles chat-replay bursts: after ~90 pages in quick succession it
+// starts answering with empty pages (getChatPages → null). Unpaced, a long VOD
+// lost ~80% of its samples that way and the scanner went chat-blind past the
+// first hour or two. So: every throttled page is re-queued, and all workers
+// share one cooldown that grows while Twitch keeps throttling and shrinks
+// once it stops. The coarse pass runs alongside the ~2-3 min audio scan, so
+// pacing it inside this budget doesn't make a scan slower.
+const CHAT_BUDGET_MS = 150_000;
+const PROBE_BUDGET_MS = 30_000;
+const COOLDOWN_MIN_MS = 1_000;
+const COOLDOWN_MAX_MS = 20_000;
+
+/**
+ * Sample chat pages at many offsets, batched and paced; null = that sample
+ * still failed when the time budget ran out.
+ */
+async function samplePages(
+  videoId: string,
+  offsets: number[],
+  fetchPages = getChatPages,
+  budgetMs = CHAT_BUDGET_MS,
+): Promise<(ChatSample[] | null)[]> {
+  const out: (ChatSample[] | null)[] = offsets.map(() => null);
+  const queue: number[][] = [];
+  for (let i = 0; i < offsets.length; i += BATCH) queue.push(offsets.slice(i, i + BATCH).map((_, j) => i + j));
+  const deadline = Date.now() + budgetMs;
+  let coolUntil = 0;
+  let cooldown = 0;
+  const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+  await Promise.all(Array.from({ length: Math.min(CONCURRENCY, queue.length) }, async () => {
+    while (queue.length && Date.now() < deadline) {
+      const wait = coolUntil - Date.now();
+      if (wait > 0) { await sleep(Math.min(wait, deadline - Date.now())); continue; }
+      const idx = queue.shift()!;
+      const pages = await fetchPages(videoId, idx.map((i) => offsets[i])).catch(() => idx.map(() => null));
+      const failed = idx.filter((i, j) => { out[i] = pages[j] ?? null; return out[i] === null; });
+      if (failed.length) {
+        queue.push(failed);
+        cooldown = Math.min(COOLDOWN_MAX_MS, cooldown ? cooldown * 2 : COOLDOWN_MIN_MS);
+        coolUntil = Date.now() + cooldown;
+      } else if (cooldown) {
+        cooldown = cooldown > COOLDOWN_MIN_MS ? cooldown / 2 : 0;
+      }
+    }
+  }));
+  return out;
 }
 
 /** Normalized [0,1] loudness series + its sample offsets, ready for peak-picking/lookup. */
@@ -145,7 +191,10 @@ export async function scanTwitchVodHighlights(
   // Live mode: scan only [from, to] of a still-recording VOD (the part not
   // scanned by an earlier pass). Omitted = the whole VOD, as before.
   range?: { from: number; to: number },
+  deps: ScanDeps = {},
 ): Promise<ScanResult> {
+  const fetchPages = deps.chatPages ?? getChatPages;
+  const scanAudio = deps.audio ?? ((v: string, d: number, o: { startSec?: number }) => scanVodAudioEnergy("twitch", v, d, o));
   const vid = String(videoId ?? "").trim();
   const dur = Number(durationSec);
   const want = Math.max(1, Math.min(20, Number(count) || 10));
@@ -173,28 +222,22 @@ export async function scanTwitchVodHighlights(
   for (let t = Math.max(30, from); t < to - 10; t += step) offsets.push(t);
 
   const [samples, audioScan] = await Promise.all([
-    (async () => {
-      const s = await samplePages(vid, offsets);
-      // Retry failed slots once so a dropped request can't hide a real spike.
-      const failedIdx = s.flatMap((x, i) => (x === null ? [i] : []));
-      if (failedIdx.length > 0 && failedIdx.length <= offsets.length / 2) {
-        const retried = await samplePages(vid, failedIdx.map((i) => offsets[i]));
-        failedIdx.forEach((i, j) => { s[i] = retried[j]; });
-      }
-      return s;
-    })(),
+    samplePages(vid, offsets, fetchPages),
     (range
-      ? scanVodAudioEnergy("twitch", vid, span, { startSec: from })
-      : scanVodAudioEnergy("twitch", vid, dur)).catch(() => null),
+      ? scanAudio(vid, span, { startSec: from })
+      : scanAudio(vid, dur, {})).catch(() => null),
   ]);
 
-  if (samples.filter((s) => s === null).length > offsets.length / 2) {
+  const audio = audioScan ? prepareAudio(audioScan) : null;
+  // Mostly-missing chat (replay off, or Twitch kept throttling past the
+  // budget) would rank whatever slice did load: rank by audio instead.
+  const chatMissing = samples.filter((s) => s === null).length > offsets.length / 2;
+  if (chatMissing && !audio) {
     return { ok: false, status: 502, error: "Chat replay isn't available for this VOD." };
   }
 
   const scored: PageScore[] = samples.map((s) => (s ? scorePage(s, keywords) : ZERO_SCORE));
-  const chatDead = Math.max(...scored.map((x) => x.score)) === 0;
-  const audio = audioScan ? prepareAudio(audioScan) : null;
+  const chatDead = chatMissing || Math.max(...scored.map((x) => x.score)) === 0;
 
   if (chatDead) {
     if (!audio) {
@@ -220,7 +263,8 @@ export async function scanTwitchVodHighlights(
   }
 
   // The VOD's normal chat level — the floor a spike is measured against.
-  const baselineMsgsPer5 = median(scored.map((x) => x.msgsPer5));
+  // (Samples that never loaded aren't "quiet" — leave them out.)
+  const baselineMsgsPer5 = median(scored.filter((_, i) => samples[i] !== null).map((x) => x.msgsPer5));
   // This VOD's own "typical strong chat moment" scale — used to weigh the
   // audio contribution proportionally instead of a fixed magic number.
   const chatReferenceScale = percentile(scored.map((x) => x.score).filter((s) => s > 0), 90);
@@ -249,10 +293,10 @@ export async function scanTwitchVodHighlights(
   // ── Refine: probe halfway between grid points around each chat-driven
   // candidate; audio-only candidates get one direct chat probe at their exact
   // time so they still carry real msgsPer5/hype/clip fields. ──
-  const probeOffsets = merged.flatMap((c) => c.fromChat
+  const probeOffsets = [...new Set(merged.flatMap((c) => c.fromChat
     ? [c.t - Math.round(step / 2), c.t + Math.round(step / 2)].filter((p) => p >= from && p < to - 10)
-    : []);
-  const probePages = probeOffsets.length ? await samplePages(vid, probeOffsets) : [];
+    : [Math.round(c.t)]))];
+  const probePages = probeOffsets.length ? await samplePages(vid, probeOffsets, fetchPages, PROBE_BUDGET_MS) : [];
   const probeMap = new Map(probeOffsets.map((t, j) => [t, probePages[j]]));
 
   const refined = await pMap(merged, async (c) => {
@@ -270,8 +314,7 @@ export async function scanTwitchVodHighlights(
       t = best.t; page = best.page; sc = best;
     } else {
       t = Math.round(c.t);
-      const pg = (await getChatPages(vid, [t]).catch(() => [null]))[0];
-      page = pg ?? [];
+      page = probeMap.get(t) ?? [];
       sc = scorePage(page, keywords);
     }
 

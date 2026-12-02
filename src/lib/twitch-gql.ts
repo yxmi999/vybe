@@ -279,6 +279,7 @@ type CommentsPage = {
             message?: { fragments?: { text?: string }[] };
           };
         }[];
+        pageInfo?: { hasNextPage?: boolean; hasPreviousPage?: boolean };
       } | null;
     } | null;
   };
@@ -297,8 +298,14 @@ function commentsOp(videoId: string, offsetSec: number) {
 }
 
 function parseCommentsPage(page: CommentsPage): ChatSample[] | null {
-  const edges = page.data?.video?.comments?.edges;
+  const comments = page.data?.video?.comments;
+  const edges = comments?.edges;
   if (!edges) return null;
+  // The query returns the comments AFTER the offset, so a real quiet stretch
+  // still comes back with later messages. An empty page with no neighbours
+  // either way is Twitch throttling a burst of requests, not dead chat:
+  // report it as a failed fetch so the caller backs off and retries.
+  if (edges.length === 0 && !comments?.pageInfo?.hasNextPage && !comments?.pageInfo?.hasPreviousPage) return null;
   return edges
     .map((e) => e.node)
     .filter((n): n is NonNullable<typeof n> => !!n)
