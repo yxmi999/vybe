@@ -162,13 +162,14 @@ export async function tagReactions<T extends { t: number }>(
   ref: string,
   moments: T[],
   concurrency = 3,
+  deadline?: number,   // epoch ms: no new check starts after this; unchecked moments stay untagged
 ): Promise<(T & { reactionKind?: string; reactionIntensity?: number; reactionConfirmed?: boolean })[]> {
   const checkCount = Math.min(moments.length, MAX_REACTION_CHECKS);
   const results = new Array<ReactionVerifyResult>(checkCount);
   let next = 0;
   await Promise.all(
     Array.from({ length: Math.min(concurrency, checkCount) }, async () => {
-      while (next < checkCount) {
+      while (next < checkCount && !(deadline != null && Date.now() > deadline)) {
         const i = next++;
         results[i] = await verifyReactionInSection(platform, ref, moments[i].t);
       }
@@ -176,7 +177,7 @@ export async function tagReactions<T extends { t: number }>(
   );
 
   return moments.map((m, i) => (
-    i < checkCount
+    i < checkCount && results[i]
       ? { ...m, reactionKind: results[i].reaction, reactionIntensity: results[i].intensity, reactionConfirmed: results[i].confirmed }
       : m
   ));

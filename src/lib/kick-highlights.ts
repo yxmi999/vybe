@@ -9,7 +9,7 @@ import {
   keywordPeakTimes, unionTimes, whichKeywords, KEYWORD_HIT_BOOST,
   AUDIO_SIGNAL_WEIGHT, AUDIO_MERGE_WINDOW_SEC,
 } from "./chat-highlights";
-import { finalizeHighlights, poolSize, streamBaseline } from "./highlight-finalize";
+import { finalizeHighlights, poolSize, streamBaseline, FINALIZE_START_BY_MS } from "./highlight-finalize";
 import { scanVodAudioEnergy, type LoudnessScan } from "./audio-signal";
 import type { HighlightMoment, ScanResult } from "./twitch-highlights";
 
@@ -117,6 +117,7 @@ export async function scanKickVodHighlights(opts: {
   const want = Math.max(1, Math.min(20, Number(opts.count) || 10));
   const kw = opts.keywords ?? [];
   const ref = opts.vodRef || undefined;
+  const scanStart = Date.now();
   const getWindow = (t: number) => (deps.chatWindow ? deps.chatWindow(t) : chatWindow(chId, startMs, t));
   const scanAudio = deps.audio ?? ((r: string, d: number) => scanVodAudioEnergy("kick", r, d));
 
@@ -178,7 +179,7 @@ export async function scanKickVodHighlights(opts: {
         audioLevel: Math.round(m.level * 100),
         audioSpike: true,
       }));
-    const ranked = await finalizeHighlights("kick", ref, moments, want, kw, streamBaseline(audioScan?.levels));
+    const ranked = await finalizeHighlights("kick", ref, moments, want, kw, streamBaseline(audioScan?.levels), scanStart + FINALIZE_START_BY_MS);
     return { ok: true, moments: ranked, scanned: offsets.length, stepSec: step, baselineMsgsPer5: 0 };
   }
 
@@ -288,7 +289,7 @@ export async function scanKickVodHighlights(opts: {
   // reactions on the shortlist, using the VOD uuid if the client sent one
   // (Kick's chat-window scan doesn't need it, but cutting a section for
   // either verification pass does).
-  const ranked = await finalizeHighlights("kick", ref, moments, want, kw, streamBaseline(audioScan?.levels));
+  const ranked = await finalizeHighlights("kick", ref, moments, want, kw, streamBaseline(audioScan?.levels), scanStart + FINALIZE_START_BY_MS);
 
   return { ok: true, moments: ranked, scanned: offsets.length, stepSec: step, baselineMsgsPer5 };
 }

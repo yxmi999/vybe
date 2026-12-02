@@ -32,6 +32,8 @@ import {
   clippedMoments,
 } from "../src/lib/chat-highlights";
 import { snapToSilence } from "../src/lib/silence";
+import { tagKeywordMatches } from "../src/lib/keyword-verify";
+import { tagReactions } from "../src/lib/reaction-verify";
 import { refineBoxToEdges, detectContentRows } from "../src/lib/facecam";
 import { panelForFacecam, panelForGameplay, splitCropRect, SPLIT_LAYOUTS } from "../src/lib/clip-filters";
 import { chunkSubtitle } from "../src/lib/clip-render";
@@ -140,6 +142,17 @@ section("clippedMoments");
   ok("moment sits at the view-weighted middle", m[0].t === Math.round((1015 * 500 + 1025 * 1500) / 2000));
   ok("low-view clips are dropped", !m.some((x) => x.t > 8000));
   ok("no clips → no moments", clippedMoments([]).length === 0);
+}
+
+// ── AI-check deadline ──────────────────────────────────────────────────────────
+section("AI checks respect the scan deadline");
+async function deadlineTests() {
+  const moments = [{ t: 100, score: 5 }, { t: 900, score: 3 }];
+  const past = Date.now() - 1;
+  const kw = await tagKeywordMatches("twitch", "0", moments, ["win"], 3, { deadline: past });
+  ok("keyword check: nothing starts past the deadline", kw.length === 2 && kw.every((m, i) => m === moments[i]));
+  const rx = await tagReactions("twitch", "0", moments, 3, past);
+  ok("reaction check: nothing starts past the deadline", rx.length === 2 && rx.every((m) => !("reactionKind" in m)));
 }
 
 // ── isClipRequest / isHype separation ──────────────────────────────────────────
@@ -418,6 +431,9 @@ section("chunkSubtitle (classic subtitles never overflow)");
   ok("no word timings → proportional split", noWords.length > 1 && Math.abs(noWords[noWords.length - 1].end - 6) < 1e-9);
 }
 
-// ── summary ────────────────────────────────────────────────────────────────────
-console.log(`\n${failed === 0 ? "✓ all passed" : "✗ failures"}: ${passed} passed, ${failed} failed`);
-process.exit(failed === 0 ? 0 : 1);
+// ── summary (after the async checks) ───────────────────────────────────────────
+deadlineTests().catch((err) => ok("deadline tests ran", false, String(err))).finally(() => {
+  console.log(`
+${failed === 0 ? "✓ all passed" : "✗ failures"}: ${passed} passed, ${failed} failed`);
+  process.exit(failed === 0 ? 0 : 1);
+});

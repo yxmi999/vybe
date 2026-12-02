@@ -22,7 +22,7 @@ import {
   keywordPeakTimes, unionTimes, whichKeywords, KEYWORD_HIT_BOOST, AUDIO_MERGE_WINDOW_SEC,
   areaScore, pageRate, shoutShare, AREA_RADIUS_SEC, clippedMoments,
 } from "./chat-highlights";
-import { finalizeHighlights, poolSize, streamBaseline } from "./highlight-finalize";
+import { finalizeHighlights, poolSize, streamBaseline, FINALIZE_START_BY_MS } from "./highlight-finalize";
 import { scanVodAudioEnergy, type LoudnessScan } from "./audio-signal";
 
 const MAX_SAMPLES = 560;   // what ~5 pages/s fits in the budget: one per ~64s on a 10h VOD
@@ -279,7 +279,7 @@ export async function scanTwitchVodHighlights(
         audioLevel: Math.round(m.level * 100),
         audioSpike: true,
       }));
-    return finalizeShortlist(vid, moments, want, keywords, offsets.length, step, 0, streamBaseline(audioScan?.levels));
+    return finalizeShortlist(vid, moments, want, keywords, offsets.length, step, 0, streamBaseline(audioScan?.levels), scanStart + FINALIZE_START_BY_MS);
   }
 
   // The VOD's normal chat level — the floor a spike is measured against.
@@ -392,7 +392,7 @@ export async function scanTwitchVodHighlights(
       viewerClipViews: m.viewerClipViews,
     }));
 
-  return finalizeShortlist(vid, moments, want, keywords, offsets.length, step, baselineMsgsPer5, streamBaseline(audioScan?.levels));
+  return finalizeShortlist(vid, moments, want, keywords, offsets.length, step, baselineMsgsPer5, streamBaseline(audioScan?.levels), scanStart + FINALIZE_START_BY_MS);
 }
 
 /**
@@ -410,7 +410,8 @@ async function finalizeShortlist(
   stepSec: number,
   baselineMsgsPer5: number,
   streamBaselineDb: number | null,
+  deadline?: number,
 ): Promise<ScanResult> {
-  const moments = await finalizeHighlights("twitch", vid, pool, want, keywords, streamBaselineDb);
+  const moments = await finalizeHighlights("twitch", vid, pool, want, keywords, streamBaselineDb, deadline);
   return { ok: true, moments, scanned, stepSec, baselineMsgsPer5 };
 }
