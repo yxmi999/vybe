@@ -30,7 +30,7 @@ const MAX_SAMPLES_KEYWORDS = 900; // denser when hunting keywords
 const CONCURRENCY = 16;
 
 type ChatMessage = { content?: string; type?: string; sender?: { username?: string } };
-type WindowMsg = { text: string; author?: string };
+export type WindowMsg = { text: string; author?: string };
 
 function isoAt(startMs: number, offsetSec: number): string {
   return new Date(startMs + offsetSec * 1000).toISOString().replace(/\.\d{3}Z$/, "Z");
@@ -78,6 +78,15 @@ function scoreWindow(msgs: WindowMsg[], keywords: string[] = []): WindowScore {
   };
 }
 
+/**
+ * Network seams, injectable so the detection benchmark (scripts/bench-detection.ts)
+ * can replay cached chat/audio instead of refetching on every tuning run.
+ */
+export type KickScanDeps = {
+  chatWindow?: (offsetSec: number) => Promise<WindowMsg[] | null>;
+  audio?: (vodRef: string, durationSec: number) => Promise<LoudnessScan | null>;
+};
+
 /** Normalized [0,1] loudness series + its sample offsets, ready for peak-picking/lookup. */
 function prepareAudio(scan: LoudnessScan): { offsets: number[]; smoothed: number[]; norm: number[] } {
   const { levels, windowSec } = scan;
@@ -101,13 +110,15 @@ export async function scanKickVodHighlights(opts: {
   count?: number;
   keywords?: string[];
   vodRef?: string;        // VOD uuid — enables the audio + verification passes
-}): Promise<ScanResult> {
+}, deps: KickScanDeps = {}): Promise<ScanResult> {
   const chId = Number(opts.channelId);
   const startMs = Date.parse(String(opts.startTime ?? ""));
   const dur = Number(opts.durationSec);
   const want = Math.max(1, Math.min(20, Number(opts.count) || 10));
   const kw = opts.keywords ?? [];
   const ref = opts.vodRef || undefined;
+  const getWindow = (t: number) => (deps.chatWindow ? deps.chatWindow(t) : chatWindow(chId, startMs, t));
+  const scanAudio = deps.audio ?? ((r: string, d: number) => scanVodAudioEnergy("kick", r, d));
 
   if (!chId || Number.isNaN(startMs) || !Number.isFinite(dur)) {
     return { ok: false, status: 400, error: "channelId, startTime, and durationSec are required" };
@@ -125,17 +136,17 @@ export async function scanKickVodHighlights(opts: {
 
   const [samples, audioScan] = await Promise.all([
     (async () => {
-      const s = await pMap(offsets, (t) => chatWindow(chId, startMs, t), CONCURRENCY);
+      const s = await pMap(offsets, getWindow, CONCURRENCY);
       // A failed window scores zero and can hide a real spike — retry them
       // once at lower concurrency before giving up on those slots.
       const failedIdx = s.flatMap((x, i) => (x === null ? [i] : []));
       if (failedIdx.length > 0 && failedIdx.length <= offsets.length / 2) {
-        const retried = await pMap(failedIdx, (i) => chatWindow(chId, startMs, offsets[i]), 4);
+        const retried = await pMap(failedIdx, (i) => getWindow(offsets[i]), 4);
         failedIdx.forEach((i, j) => { s[i] = retried[j]; });
       }
       return s;
     })(),
-    ref ? scanVodAudioEnergy("kick", ref, dur).catch(() => null) : Promise.resolve(null),
+    ref ? scanAudio(ref, dur).catch(() => null) : Promise.resolve(null),
   ]);
 
   const failed = samples.filter((s) => s === null).length;
@@ -211,7 +222,7 @@ export async function scanKickVodHighlights(opts: {
           (p) => p >= 0 && p < dur - WINDOW_SEC,
         );
         for (const p of probes) {
-          const pmsgs = await chatWindow(chId, startMs, p);
+          const pmsgs = await getWindow(p);
           if (pmsgs) {
             const s = scoreWindow(pmsgs, kw);
             if (s.score > best.score) best = { t: p, msgs: pmsgs, ...s };
@@ -220,7 +231,7 @@ export async function scanKickVodHighlights(opts: {
         t = best.t; msgs = best.msgs; sc = best;
       } else {
         t = Math.round(c.t);
-        msgs = (await chatWindow(chId, startMs, t)) ?? [];
+        msgs = (await getWindow(t)) ?? [];
         sc = scoreWindow(msgs, kw);
       }
 

@@ -25,10 +25,9 @@ import {
 import { finalizeHighlights, poolSize, streamBaseline } from "./highlight-finalize";
 import { scanVodAudioEnergy, type LoudnessScan } from "./audio-signal";
 
-const MAX_SAMPLES = 480;   // ≈ one per minute on an 8h VOD
-const MAX_SAMPLES_KEYWORDS = 720; // denser when hunting keywords
+const MAX_SAMPLES = 560;   // what ~5 pages/s fits in the budget: one per ~64s on a 10h VOD
+const MAX_SAMPLES_KEYWORDS = 640; // denser when hunting keywords (budget-bound)
 const BATCH = 10;          // GQL operations per HTTP request
-const CONCURRENCY = 5;     // batches in flight
 
 export type HighlightMoment = {
   rank: number;
@@ -118,19 +117,21 @@ export type ScanDeps = {
   audio?: (videoId: string, durationSec: number, opts: { startSec?: number }) => Promise<LoudnessScan | null>;
 };
 
-// Twitch throttles chat-replay bursts: after ~90 pages in quick succession it
+// Twitch throttles chat-replay BURSTS: after ~90 pages in quick succession it
 // starts answering with empty pages (getChatPages → null). Unpaced, a long VOD
 // lost ~80% of its samples that way and the scanner went chat-blind past the
-// first hour or two. So: every throttled page is re-queued, and all workers
-// share one cooldown that grows while Twitch keeps throttling and shrinks
-// once it stops. The coarse pass runs alongside the ~2-3 min audio scan, so
-// pacing it inside this budget doesn't make a scan slower.
+// first hour or two. A steady stream — one 10-page request at a time, at most
+// one every 2s (~5 pages/s) — measured 0% throttled, so that's the pace; a
+// throttled page still gets re-queued behind a growing cooldown, just in case.
+// The coarse pass runs alongside the ~2-3 min audio scan, so it costs no
+// extra wall time inside its budget.
 const CHAT_BUDGET_MS = 130_000;
 const DENSE_BUDGET_MS = 50_000;
+const BATCH_INTERVAL_MS = 2_000;
 // Areas shortlisted from the coarse grid for a dense read (≈180 extra pages).
 const AREAS = 30;
 const DENSE_STEPS = [-60, -40, -20, 20, 40, 60];
-const COOLDOWN_MIN_MS = 1_000;
+const COOLDOWN_MIN_MS = 2_000;
 const COOLDOWN_MAX_MS = 20_000;
 
 /**
@@ -144,31 +145,37 @@ async function samplePages(
   budgetMs = CHAT_BUDGET_MS,
 ): Promise<(ChatSample[] | null)[]> {
   const out: (ChatSample[] | null)[] = offsets.map(() => null);
-  const queue: number[][] = [];
-  for (let i = 0; i < offsets.length; i += BATCH) queue.push(offsets.slice(i, i + BATCH).map((_, j) => i + j));
+  // Each batch takes offsets spread across the whole timeline (batch b gets
+  // b, b+n, b+2n…), so if the budget runs out, coverage thins evenly instead
+  // of leaving the end of the VOD unread.
+  const nBatches = Math.ceil(offsets.length / BATCH);
+  const queue: number[][] = Array.from({ length: nBatches }, (_, b) =>
+    Array.from({ length: BATCH }, (_, k) => b + k * nBatches).filter((i) => i < offsets.length));
   const deadline = Date.now() + budgetMs;
-  let coolUntil = 0;
   let cooldown = 0;
-  const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+  const sleep = (ms: number) => new Promise((r) => setTimeout(r, Math.max(0, ms)));
 
-  await Promise.all(Array.from({ length: Math.min(CONCURRENCY, queue.length) }, async () => {
-    while (queue.length && Date.now() < deadline) {
-      const wait = coolUntil - Date.now();
-      if (wait > 0) { await sleep(Math.min(wait, deadline - Date.now())); continue; }
-      const idx = queue.shift()!;
-      const pages = await fetchPages(videoId, idx.map((i) => offsets[i])).catch(() => idx.map(() => null));
-      const failed = idx.filter((i, j) => { out[i] = pages[j] ?? null; return out[i] === null; });
-      if (failed.length) {
-        queue.push(failed);
-        cooldown = Math.min(COOLDOWN_MAX_MS, cooldown ? cooldown * 2 : COOLDOWN_MIN_MS);
-        coolUntil = Date.now() + cooldown;
-      } else if (cooldown) {
-        cooldown = cooldown > COOLDOWN_MIN_MS ? cooldown / 2 : 0;
-      }
+  while (queue.length && Date.now() < deadline) {
+    const idx = queue.shift()!;
+    const started = Date.now();
+    const pages = await fetchPages(videoId, idx.map((i) => offsets[i])).catch(() => idx.map(() => null));
+    const failed = idx.filter((i, j) => { out[i] = pages[j] ?? null; return out[i] === null; });
+    let next = started + BATCH_INTERVAL_MS;
+    if (failed.length) {
+      queue.push(failed);
+      cooldown = Math.min(COOLDOWN_MAX_MS, cooldown ? cooldown * 2 : COOLDOWN_MIN_MS);
+      next = Date.now() + cooldown;
+    } else {
+      cooldown = 0;
+      // An answer this fast came from a cache (the benchmark's), not Twitch.
+      if (Date.now() - started < 30) next = 0;
     }
-  }));
+    if (queue.length) await sleep(Math.min(next, deadline) - Date.now());
+  }
   return out;
 }
+
+const asArea = (page: ChatSample[]) => ({ rate: pageRate(page), msgs: page });
 
 /** Normalized [0,1] loudness series + its sample offsets, ready for peak-picking/lookup. */
 function prepareAudio(scan: LoudnessScan): { offsets: number[]; smoothed: number[]; norm: number[] } {
@@ -275,7 +282,7 @@ export async function scanTwitchVodHighlights(
   // way a whole area is (rate × distinct chatters × shouting), smoothed so a
   // lone noisy page doesn't win. ──
   const coarse = smooth(samples.map((s, i) =>
-    s ? areaScore([s], baseRate) * (1 + scored[i].keywordRatio * 4) : 0));
+    s ? areaScore([asArea(s)], baseRate) * (1 + scored[i].keywordRatio * 4) : 0));
   // Live windows are short — allow closer peaks (still never overlapping clips).
   const minGap = shortWindow ? 90 : Math.max(180, step * 2);
   let areaTimes = pickPeaks(coarse, offsets, AREA_RADIUS_SEC * 2, AREAS).map((i) => offsets[i]);
@@ -315,7 +322,7 @@ export async function scanTwitchVodHighlights(
     const sc = scorePage(pages.flat(), keywords);
     const audioIdx = audio ? nearestIndex(audio.offsets, t) : -1;
     const audioLevel = audioIdx >= 0 ? Math.round(audio!.norm[audioIdx] * 100) : undefined;
-    const value = areaScore(pages, baseRate) * (1 + sc.clipRatio * 3) * (1 + sc.keywordRatio * 4);
+    const value = areaScore(pages.map(asArea), baseRate) * (1 + sc.clipRatio * 3) * (1 + sc.keywordRatio * 4);
     return {
       t, page, value, audioLevel,
       msgsPer5: Math.round(pageRate(page) * 5),

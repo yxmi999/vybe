@@ -115,13 +115,14 @@ section("area scoring");
   ok("pageRate: 50 msgs over 5s = 10/s", approx(pageRate(page(50, 5)), 10));
   ok("pageRate: span floored at 1s", pageRate(page(10, 0)) === 10);
   ok("pageRate: empty page = 0", pageRate([]) === 0);
-  ok("areaScore: no pages = 0", areaScore([[], []], 1) === 0);
-  const fast = areaScore([page(50, 5), page(50, 5)], 2);
-  const burst = areaScore([page(50, 5), page(50, 50)], 2);
+  const A = (p: ReturnType<typeof page>) => ({ rate: pageRate(p), msgs: p });
+  ok("areaScore: no pages = 0", areaScore([A([]), A([])], 1) === 0);
+  const fast = areaScore([A(page(50, 5)), A(page(50, 5))], 2);
+  const burst = areaScore([A(page(50, 5)), A(page(50, 50))], 2);
   ok("sustained fast chat beats a one-page burst", fast > burst, `${fast} vs ${burst}`);
-  ok("many chatters beat a few spammers", areaScore([page(50, 5)], 2) > areaScore([page(50, 5, "hi", 3)], 2));
-  ok("shouting lifts the score", areaScore([page(50, 5, "LETS GO")], 2) > areaScore([page(50, 5, "lets go")], 2));
-  ok("score is relative to the VOD's normal rate", approx(areaScore([page(50, 5)], 2), 2 * areaScore([page(50, 5)], 4)));
+  ok("many chatters beat a few spammers", areaScore([A(page(50, 5))], 2) > areaScore([A(page(50, 5, "hi", 3))], 2));
+  ok("shouting lifts the score", areaScore([A(page(50, 5, "LETS GO"))], 2) > areaScore([A(page(50, 5, "lets go"))], 2));
+  ok("score is relative to the VOD's normal rate", approx(areaScore([A(page(50, 5))], 2), 2 * areaScore([A(page(50, 5))], 4)));
 }
 
 // ── isClipRequest / isHype separation ──────────────────────────────────────────

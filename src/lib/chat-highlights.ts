@@ -352,13 +352,15 @@ export function pageRate(page: { offset: number }[]): number {
 /**
  * How clip-worthy a stretch of chat is: its mean message rate (relative to
  * the VOD's typical rate) × the share of distinct chatters × (1 + the share
- * of shouted messages). `pages` are the replay pages sampled inside it.
+ * of shouted messages). `pages` are the chat samples read inside it, each with
+ * its message rate (msgs/s) — Twitch pages via pageRate, Kick's fixed 5s
+ * windows as count / 5.
  */
-export function areaScore(pages: { offset: number; text: string; author?: string }[][], baseRate: number): number {
-  const live = pages.filter((p) => p.length > 0);
+export function areaScore(pages: { rate: number; msgs: { text: string; author?: string }[] }[], baseRate: number): number {
+  const live = pages.filter((p) => p.msgs.length > 0);
   if (live.length === 0) return 0;
-  const meanRate = live.reduce((s, p) => s + pageRate(p), 0) / live.length;
-  const msgs = live.flat();
+  const meanRate = live.reduce((s, p) => s + p.rate, 0) / live.length;
+  const msgs = live.flatMap((p) => p.msgs);
   const shouted = msgs.filter((m) => isShouted(m.text)).length / msgs.length;
   const authors = msgs.map((m) => m.author).filter((a): a is string => !!a);
   const distinct = authors.length ? new Set(authors).size / authors.length : 1;
