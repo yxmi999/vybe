@@ -44,6 +44,7 @@ import { uploadFile } from "@/lib/upload-client";
 import { handlePlanLimit, isPlanLimitError } from "@/lib/plan-limit";
 import { SFX_LIBRARY, SFX_KEYS, type SfxKey } from "@/lib/sfx-library";
 import { saveEditSession, loadEditSession } from "@/lib/edit-session";
+import { savePendingRender, loadPendingRender, clearPendingRender, type PendingRender } from "./pending-render";
 
 // Load a media file into memory for in-browser FFmpeg / audio analysis.
 // Local (blob:/"/") URLs are read directly. Files on our Vercel Blob store are
@@ -229,14 +230,23 @@ function ClipsInner() {
   const [processPhase, setProcessPhase] = useState<"" | "loading-ff" | "loading-video" | "encoding" | "rendering" | "uploading">("");
   const [processProgress, setProcessProgress] = useState(0);
   // Server renders report no progress — tick an elapsed clock so a long
-  // render doesn't look frozen.
-  const [renderElapsed, setRenderElapsed] = useState(0);
+  // render doesn't look frozen. Measured from the job's start, so a render
+  // resumed after leaving the page shows its true age.
+  const [renderStartedAt, setRenderStartedAt] = useState(0);
+  const [clockNow, setClockNow] = useState(0);
+  const renderElapsed = Math.max(0, Math.floor((clockNow - renderStartedAt) / 1000));
   useEffect(() => {
     if (processPhase !== "rendering") return;
-    const started = Date.now();
-    const iv = window.setInterval(() => setRenderElapsed(Math.floor((Date.now() - started) / 1000)), 1000);
+    const iv = window.setInterval(() => setClockNow(Date.now()), 1000);
     return () => window.clearInterval(iv);
   }, [processPhase]);
+  // Background-render polling must stop when the editor unmounts, or a
+  // finished job would navigate away from whatever page the user is on.
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => { mountedRef.current = false; };
+  }, []);
   const [processMode, setProcessMode] = useState<"schedule" | "save">("schedule");
   const [saveDone, setSaveDone]       = useState(false);
   // Free plan caps exports to 720p + watermark — enforced server-side, so free
@@ -645,6 +655,20 @@ function ClipsInner() {
       setUrl(incoming);
       fetchClip(incoming);
       router.replace("/clips");
+    }, 0);
+    return () => clearTimeout(t);
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  // A background export still running from an earlier visit: reopen that
+  // project and keep waiting for it. Skipped when the URL opens something else.
+  useEffect(() => {
+    if (searchParams.get("resume") || searchParams.get("gen") || searchParams.get("url")) return;
+    const rec = loadPendingRender<NonNullable<ReturnType<typeof buildEditSession>>>();
+    if (!rec) return;
+    const t = setTimeout(() => {
+      if (rec.session) resumeEditSession(rec.session);
+      trackRenderJob(rec);
     }, 0);
     return () => clearTimeout(t);
   // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -2507,9 +2531,13 @@ function ClipsInner() {
   async function processClipServer(mode: "schedule" | "save" = "schedule") {
     if (!clip) return;
     const safeName = clip.title.replace(/[^a-zA-Z0-9]/g, "-").slice(0, 50) || "clip";
-    setProcessing(true); setProcessError(""); setProcessPhase("rendering"); setProcessProgress(0); setRenderElapsed(0);
+    setProcessing(true); setProcessError(""); setProcessPhase("rendering"); setProcessProgress(0);
+    setRenderStartedAt(Date.now()); setClockNow(Date.now());
+    let rec: PendingRender<NonNullable<ReturnType<typeof buildEditSession>>>;
     try {
-      const res  = await fetch("/api/clips/process", {
+      // Rendering runs as a background job; the browser polls for the result
+      // instead of holding one request open for minutes.
+      const res  = await fetch("/api/jobs/clips-render", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -2550,24 +2578,79 @@ function ClipsInner() {
           })),
         }),
       });
-      // A platform timeout/crash returns an HTML page, not JSON — don't let the
-      // parse error hide what actually happened.
-      const data = await res.json().catch(() => null) as { url?: string; error?: string } | null;
-      if (!res.ok || !data?.url) {
-        throw new Error(data?.error
-          ?? (res.status === 504
-            ? "Rendering took too long on the server. Trim the clip shorter or remove heavy effects and try again."
-            : `Processing failed (HTTP ${res.status})`));
+      // An error page from the platform isn't JSON — don't let the parse error
+      // hide what actually happened.
+      const data = await res.json().catch(() => null) as { jobId?: number; error?: string } | null;
+      if (!res.ok || typeof data?.jobId !== "number") {
+        throw new Error(data?.error ?? `Couldn't start the export (HTTP ${res.status})`);
       }
-      if (mode === "save") {
+      rec = { v: 1, jobId: data.jobId, mode, title: clip.title, safeName, startedAt: Date.now(), session: buildEditSession() };
+      savePendingRender(rec);
+    } catch (e) {
+      setProcessError(e instanceof Error ? e.message : "Processing failed");
+      setProcessing(false);
+      setProcessPhase("");
+      return;
+    }
+    await trackRenderJob(rec);
+  }
+
+  // Poll a background render until it finishes. Returns null if the editor
+  // unmounted meanwhile — the job keeps running and the pending record lets
+  // the next visit pick it up.
+  async function waitForRenderJob(jobId: number): Promise<string | null> {
+    let failures = 0;
+    for (;;) {
+      if (!mountedRef.current) return null;
+      try {
+        const res = await fetch(`/api/jobs/${jobId}`, { cache: "no-store" });
+        const data = await res.json().catch(() => null) as
+          { status?: string; result?: { url?: string } | null; error?: string | null } | null;
+        if (res.status === 404) throw new Error("This export can no longer be found. Please export again.");
+        if (res.ok && data) {
+          failures = 0;
+          if (data.status === "done") {
+            if (!data.result?.url) throw new Error("The export finished but returned no video.");
+            return data.result.url;
+          }
+          if (data.status === "error") throw new Error(data.error || "Rendering failed");
+        } else if (++failures >= 5) {
+          throw new Error(data?.error ?? `Lost track of the export (HTTP ${res.status})`);
+        }
+      } catch (e) {
+        // Network blips while polling are retried; real job failures are not.
+        if (!(e instanceof TypeError) || ++failures >= 5) throw e;
+      }
+      await new Promise((r) => setTimeout(r, 3000));
+    }
+  }
+
+  // Show progress for a background render, then download it or move on to
+  // Compose. Uses the snapshot saved when the export started, so it also
+  // works for a render resumed after leaving the page.
+  async function trackRenderJob(rec: PendingRender<NonNullable<ReturnType<typeof buildEditSession>>>) {
+    setProcessing(true); setProcessError(""); setProcessMode(rec.mode); setSaveDone(false);
+    setProcessPhase("rendering"); setProcessProgress(0);
+    setRenderStartedAt(rec.startedAt); setClockNow(Date.now());
+    try {
+      const url = await waitForRenderJob(rec.jobId);
+      if (!url) return; // left the page; picked up again on the next visit
+      clearPendingRender();
+      if (!mountedRef.current) return;
+      if (rec.mode === "save") {
         setProcessPhase("uploading");
-        const fileRes = await fetch(data.url);
-        triggerDownload(await fileRes.blob(), `${safeName}.mp4`);
+        const fileRes = await fetch(url);
+        triggerDownload(await fileRes.blob(), `${rec.safeName}.mp4`);
         flagSaved();
         return;
       }
-      goToCompose(data.url);
+      const sessionId = rec.session ? saveEditSession(rec.session, url, rec.title) : null;
+      const params = new URLSearchParams({ videoUrl: url, videoTitle: rec.title });
+      if (sessionId) params.set("session", sessionId);
+      router.push(`/compose?${params}`);
     } catch (e) {
+      clearPendingRender();
+      if (!mountedRef.current) return;
       setProcessError(e instanceof Error ? e.message : "Processing failed");
       setProcessing(false);
       setProcessPhase("");

@@ -1,15 +1,12 @@
 import { NextRequest, NextResponse } from "next/server";
 import { getServerSession } from "@/lib/auth";
 import { renderClip } from "@/lib/clip-render";
-import { withRenderDeadline, RenderTimeoutError } from "@/lib/render-deadline";
+import { withRenderDeadline, RenderTimeoutError, RENDER_DEADLINE_MARGIN_MS } from "@/lib/render-deadline";
 
 export const maxDuration = 300;
-// Stop ffmpeg this long before Vercel kills the function, leaving room to
-// answer with a real error instead of the platform's timeout page.
-const DEADLINE_MARGIN_MS = 25_000;
 
 export async function POST(req: NextRequest) {
-  const deadlineAt = Date.now() + maxDuration * 1000 - DEADLINE_MARGIN_MS;
+  const deadlineAt = Date.now() + maxDuration * 1000 - RENDER_DEADLINE_MARGIN_MS;
   const session = await getServerSession();
   if (!session) return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
 

@@ -8,6 +8,10 @@ import { AsyncLocalStorage } from "async_hooks";
 
 const store = new AsyncLocalStorage<number>();
 
+// How long before the function's hard limit to stop ffmpeg: leaves time to
+// upload the result or report the timeout.
+export const RENDER_DEADLINE_MARGIN_MS = 25_000;
+
 export function withRenderDeadline<T>(deadlineAt: number, fn: () => Promise<T>): Promise<T> {
   return store.run(deadlineAt, fn);
 }

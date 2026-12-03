@@ -3,6 +3,18 @@ import { generateSubtitles, type SubtitleGenerationInput } from "./subtitle-gene
 import { planAutoEdit, type AutoEditInput } from "./auto-edit";
 import { analyzeReference } from "./style-analyze";
 import { parseInlineStyle, resolveStyle } from "./style-store";
+import { renderClip, type RenderClipInput } from "./clip-render";
+import { withRenderDeadline, RENDER_DEADLINE_MARGIN_MS } from "./render-deadline";
+
+// Editor export, run in the background so the browser polls instead of
+// holding a request open. Same overrides as /api/clips/process: the session's
+// user, ledgered as an export, not charged against the monthly quota.
+registerJob("clips-render", async (input, { userId, deadlineAt }) => {
+  const body = (input ?? {}) as Partial<RenderClipInput>;
+  if (typeof body.videoUrl !== "string" || !body.videoUrl) throw new Error("videoUrl is required");
+  return withRenderDeadline(deadlineAt - RENDER_DEADLINE_MARGIN_MS, () =>
+    renderClip({ ...body, videoUrl: body.videoUrl as string, userId, recordKind: "export", countsQuota: false }));
+});
 
 registerJob("clips-subtitles", (input) => generateSubtitles(input as SubtitleGenerationInput));
 
