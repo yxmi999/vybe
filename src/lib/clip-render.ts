@@ -4,6 +4,7 @@
 // `renderClip()`.
 import ffmpegInstaller from "@ffmpeg-installer/ffmpeg";
 import ffmpeg from "fluent-ffmpeg";
+import { armRenderDeadline, RenderTimeoutError } from "./render-deadline";
 import { unlink, writeFile } from "fs/promises";
 import { existsSync } from "fs";
 import path from "path";
@@ -573,9 +574,12 @@ async function runFfmpegNow(args: FfmpegArgs): Promise<void> {
 
   function run(cmd: ReturnType<typeof ffmpeg>): Promise<void> {
     return new Promise<void>((resolve, reject) => {
+      let disarm: () => boolean;
+      try { disarm = armRenderDeadline(cmd); } catch (e) { reject(e); return; }
       cmd
-        .on("end", () => resolve())
+        .on("end", () => { disarm(); resolve(); })
         .on("error", (err: Error, _stdout: unknown, stderr: unknown) => {
+          if (disarm()) { reject(new RenderTimeoutError()); return; }
           // fluent-ffmpeg's message is just "Conversion failed!" — surface the
           // tail of stderr, which has the actual reason.
           const tail = String(stderr ?? "").split("\n").filter(Boolean).slice(-8).join("\n");
@@ -635,13 +639,18 @@ async function runFfmpegNow(args: FfmpegArgs): Promise<void> {
     if (fadeIn > 0) post.push(`fade=t=in:st=0:d=${fadeIn.toFixed(2)}`);
     if (fadeOut > 0 && outDur > 0) post.push(`fade=t=out:st=${Math.max(0, outDur - fadeOut).toFixed(2)}:d=${fadeOut.toFixed(2)}`);
     if (assFilter) post.push(assFilter);
-    const blurR = Math.max(8, Math.round(outW / 40));
+    // Blur a quarter-size copy and scale it back up: looks the same behind
+    // the foreground but costs ~1/16 the pixels — on a 1080x1920 export this
+    // halved total render time in testing.
+    const even = (n: number) => Math.max(2, Math.round(n / 2) * 2);
+    const bgW = even(outW / 4), bgH = even(outH / 4);
+    const blurR = Math.max(2, Math.round(Math.max(8, Math.round(outW / 40)) / 4));
 
     // Framed picture first, then overlay assets (clip-relative t, pre-setpts —
     // pass tScale 1), then the post chain (text, speed, fades) on top.
     const parts: string[] = [
       `[0:v]${eq}split=2[bg][fg]`,
-      `[bg]scale=${outW}:${outH}:force_original_aspect_ratio=increase,crop=${outW}:${outH},boxblur=${blurR}:1[bgb]`,
+      `[bg]scale=${bgW}:${bgH}:force_original_aspect_ratio=increase,crop=${bgW}:${bgH},boxblur=${blurR}:1,scale=${outW}:${outH}[bgb]`,
       `[fg]scale=${outW}:${outH}:force_original_aspect_ratio=decrease[fgs]`,
       `[bgb][fgs]overlay=(W-w)/2:(H-h)/2,setsar=1[vfr]`,
     ];
@@ -673,7 +682,7 @@ async function runFfmpegNow(args: FfmpegArgs): Promise<void> {
 
     cmd.complexFilter(parts.join(";"));
     cmd.map("[vout]").map(aMap);
-    cmd.outputOptions(["-c:v libx264", "-preset fast", "-crf 22", "-c:a aac", "-ar 44100", "-pix_fmt yuv420p"]);
+    cmd.outputOptions(["-c:v libx264", "-preset veryfast", "-crf 22", "-c:a aac", "-ar 44100", "-pix_fmt yuv420p"]);
     await run(cmd.output(outputPath));
     return;
   }
@@ -695,7 +704,7 @@ async function runFfmpegNow(args: FfmpegArgs): Promise<void> {
       if (aFilters.length > 0) cmd.audioFilters(aFilters);
     }
 
-    cmd.outputOptions(["-c:v libx264", "-preset fast", "-crf 22", "-c:a aac", "-ar 44100", "-pix_fmt yuv420p"]);
+    cmd.outputOptions(["-c:v libx264", "-preset veryfast", "-crf 22", "-c:a aac", "-ar 44100", "-pix_fmt yuv420p"]);
     await run(cmd.output(outputPath));
     return;
   }
@@ -715,7 +724,7 @@ async function runFfmpegNow(args: FfmpegArgs): Promise<void> {
       if (vAll.length > 0) cmd.videoFilters(vAll);
       if (aFilters.length > 0) cmd.audioFilters(aFilters);
     }
-    return run(cmd.outputOptions(["-c:v libx264", "-preset fast", "-crf 22", "-c:a aac", "-ar 44100", "-pix_fmt yuv420p"]).output(mainPath));
+    return run(cmd.outputOptions(["-c:v libx264", "-preset veryfast", "-crf 22", "-c:a aac", "-ar 44100", "-pix_fmt yuv420p"]).output(mainPath));
   })();
 
   // Card dimensions = the main clip's output dimensions so concat lines up.
@@ -739,7 +748,7 @@ async function runFfmpegNow(args: FfmpegArgs): Promise<void> {
         .input("anullsrc=channel_layout=stereo:sample_rate=44100")
         .inputFormat("lavfi")
         .videoFilters(cardFilters.length ? cardFilters : ["null"])
-        .outputOptions(["-c:v libx264", "-preset fast", "-crf 22", "-c:a aac", "-ar 44100", "-pix_fmt yuv420p", "-t", String(cardDuration)])
+        .outputOptions(["-c:v libx264", "-preset veryfast", "-crf 22", "-c:a aac", "-ar 44100", "-pix_fmt yuv420p", "-t", String(cardDuration)])
         .output(cardPath)
     );
     return cardPath;
@@ -759,7 +768,7 @@ async function runFfmpegNow(args: FfmpegArgs): Promise<void> {
     return run(
       cmd.complexFilter(filterStr)
         .map("[vcat]").map("[acat]")
-        .outputOptions(["-c:v libx264", "-preset fast", "-crf 22", "-c:a aac", "-ar 44100", "-pix_fmt yuv420p"])
+        .outputOptions(["-c:v libx264", "-preset veryfast", "-crf 22", "-c:a aac", "-ar 44100", "-pix_fmt yuv420p"])
         .output(concatPath)
     );
   })();

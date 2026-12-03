@@ -226,8 +226,17 @@ function ClipsInner() {
   const [downloading, setDownloading] = useState(false);
   const [processing, setProcessing]   = useState(false);
   const [processError, setProcessError] = useState("");
-  const [processPhase, setProcessPhase] = useState<"" | "loading-ff" | "loading-video" | "encoding" | "uploading">("");
+  const [processPhase, setProcessPhase] = useState<"" | "loading-ff" | "loading-video" | "encoding" | "rendering" | "uploading">("");
   const [processProgress, setProcessProgress] = useState(0);
+  // Server renders report no progress — tick an elapsed clock so a long
+  // render doesn't look frozen.
+  const [renderElapsed, setRenderElapsed] = useState(0);
+  useEffect(() => {
+    if (processPhase !== "rendering") return;
+    const started = Date.now();
+    const iv = window.setInterval(() => setRenderElapsed(Math.floor((Date.now() - started) / 1000)), 1000);
+    return () => window.clearInterval(iv);
+  }, [processPhase]);
   const [processMode, setProcessMode] = useState<"schedule" | "save">("schedule");
   const [saveDone, setSaveDone]       = useState(false);
   // Free plan caps exports to 720p + watermark — enforced server-side, so free
@@ -2498,7 +2507,7 @@ function ClipsInner() {
   async function processClipServer(mode: "schedule" | "save" = "schedule") {
     if (!clip) return;
     const safeName = clip.title.replace(/[^a-zA-Z0-9]/g, "-").slice(0, 50) || "clip";
-    setProcessing(true); setProcessError(""); setProcessPhase("encoding"); setProcessProgress(0);
+    setProcessing(true); setProcessError(""); setProcessPhase("rendering"); setProcessProgress(0); setRenderElapsed(0);
     try {
       const res  = await fetch("/api/clips/process", {
         method: "POST",
@@ -2541,8 +2550,15 @@ function ClipsInner() {
           })),
         }),
       });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error);
+      // A platform timeout/crash returns an HTML page, not JSON — don't let the
+      // parse error hide what actually happened.
+      const data = await res.json().catch(() => null) as { url?: string; error?: string } | null;
+      if (!res.ok || !data?.url) {
+        throw new Error(data?.error
+          ?? (res.status === 504
+            ? "Rendering took too long on the server. Trim the clip shorter or remove heavy effects and try again."
+            : `Processing failed (HTTP ${res.status})`));
+      }
       if (mode === "save") {
         setProcessPhase("uploading");
         const fileRes = await fetch(data.url);
@@ -4844,6 +4860,7 @@ function ClipsInner() {
                     {processPhase === "loading-ff"    && "Downloading FFmpeg WASM (~31 MB) · one-time"}
                     {processPhase === "loading-video" && "Fetching video into browser…"}
                     {processPhase === "encoding"      && (processProgress > 0 ? `Encoding ${processProgress}%` : "Starting encoder…")}
+                    {processPhase === "rendering"     && `Rendering on server · ${Math.floor(renderElapsed / 60)}:${String(renderElapsed % 60).padStart(2, "0")}`}
                     {processPhase === "uploading"     && "Uploading processed clip…"}
                     {!processPhase                   && "Preparing…"}
                   </p>

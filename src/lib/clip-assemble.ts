@@ -8,6 +8,7 @@
 // Clip ranges instead of silence-detected ones.
 import ffmpegInstaller from "@ffmpeg-installer/ffmpeg";
 import ffmpeg from "fluent-ffmpeg";
+import { armRenderDeadline, RenderTimeoutError } from "./render-deadline";
 import path from "path";
 import { clipVolume, type Clip } from "./timeline";
 
@@ -15,9 +16,12 @@ ffmpeg.setFfmpegPath(ffmpegInstaller.path);
 
 function run(cmd: ReturnType<typeof ffmpeg>): Promise<void> {
   return new Promise<void>((resolve, reject) => {
+    let disarm: () => boolean;
+    try { disarm = armRenderDeadline(cmd); } catch (e) { reject(e); return; }
     cmd
-      .on("end", () => resolve())
+      .on("end", () => { disarm(); resolve(); })
       .on("error", (err: Error, _stdout: unknown, stderr: unknown) => {
+        if (disarm()) { reject(new RenderTimeoutError()); return; }
         const tail = String(stderr ?? "").split("\n").filter(Boolean).slice(-8).join("\n");
         reject(new Error(tail ? `${err.message}\n${tail}` : err.message));
       })

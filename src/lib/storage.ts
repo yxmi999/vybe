@@ -88,12 +88,15 @@ export async function resolveToTempFile(mediaUrl: string, tmpPath: string): Prom
     await copyFile(localMediaPath(mediaUrl), tmpPath);
     return;
   }
+  // Stream straight to disk: buffering a long VOD cut in memory doubles the
+  // function's RAM and delays the first byte written until the very end.
   const axios = (await import("axios")).default;
   const resp = await axios.get(mediaUrl, {
-    responseType: "arraybuffer",
+    responseType: "stream",
     timeout: 120_000,
     headers: { "User-Agent": "Mozilla/5.0" },
   });
-  const { writeFile: wf } = await import("fs/promises");
-  await wf(tmpPath, Buffer.from(resp.data as ArrayBuffer));
+  const { createWriteStream } = await import("fs");
+  const { pipeline } = await import("stream/promises");
+  await pipeline(resp.data as NodeJS.ReadableStream, createWriteStream(tmpPath));
 }
