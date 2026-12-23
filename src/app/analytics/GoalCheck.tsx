@@ -2,7 +2,7 @@
 import { useState } from "react";
 import { Target, ChevronDown, Check, Loader2 } from "lucide-react";
 import {
-  VERDICTS, EARLY_HOURS, GOAL_METRICS, isPercentMetric,
+  VERDICTS, EARLY_HOURS, GOAL_METRICS, isPercentMetric, parseAmount,
   type Verdict, type PerfResult, type Goals, type GoalMetric, type MetricCheck,
 } from "@/lib/performance";
 
@@ -18,7 +18,7 @@ const PLATFORM_METRICS = GOAL_METRICS.filter((g) => !g.campaignOnly);
 const metricLabel = (m: GoalMetric) => GOAL_METRICS.find((g) => g.key === m)?.label ?? m;
 
 const PLATFORM_LABEL: Record<string, string> = {
-  youtube: "YouTube", instagram: "Instagram", twitter: "X / Twitter", tiktok: "TikTok",
+  youtube: "YouTube", instagram: "Instagram", twitter: "X", tiktok: "TikTok",
 };
 
 // Order the summary reads in: good news first, then what needs attention.
@@ -104,16 +104,13 @@ export function GoalCheckPanel({ results, platforms, baselines, goals, onGoalsSa
   }
 
   async function save() {
-    setSaving(true);
     setError(null);
-    // Accept "12K" / "1.5M" as well as plain numbers — the placeholders use that format.
-    const num = (s?: string) => {
-      const m = (s ?? "").replace(/[,\s%]/g, "").match(/^(\d*\.?\d+)([kKmM]?)$/);
-      if (!m) return 0;
-      return Number(m[1]) * (m[2].toLowerCase() === "m" ? 1e6 : m[2].toLowerCase() === "k" ? 1e3 : 1);
-    };
+    const typed = Object.values(draft).flatMap((m) => Object.values(m));
+    const bad = typed.find((v) => parseAmount(v) == null);
+    if (bad != null) { setError(`“${bad}” isn't a number. Try 500, 12K or 1.5M.`); return; }
+    setSaving(true);
     const body = Object.fromEntries(Object.entries(draft).map(([p, m]) => [
-      p, Object.fromEntries(Object.entries(m).map(([k, v]) => [k, num(v)])),
+      p, Object.fromEntries(Object.entries(m).map(([k, v]) => [k, parseAmount(v)])),
     ]));
     try {
       const res = await fetch("/api/analytics/goals", { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
@@ -132,14 +129,14 @@ export function GoalCheckPanel({ results, platforms, baselines, goals, onGoalsSa
     setDraft((d) => ({ ...d, [p]: { ...d[p], [k]: v } }));
 
   return (
-    <div className="relative overflow-hidden bg-gradient-to-br from-sky-600/[0.08] via-d12 to-d0e border border-sky-500/20 rounded-2xl mb-4">
+    <div className="bg-d12 border border-white/[0.06] rounded-2xl overflow-hidden">
       <div className="flex flex-wrap items-center gap-4 p-4">
         <div className="flex items-center justify-center w-10 h-10 rounded-xl bg-sky-500/15 border border-sky-500/25 flex-shrink-0">
           <Target size={18} className="text-sky-300" />
         </div>
-        <div className="min-w-0 flex-1">
-          <p className="text-[10px] uppercase tracking-wider text-sky-300/70 font-semibold mb-0.5">Goal check</p>
-          <p className="text-2xl font-bold text-white/95 tabular-nums leading-tight">
+        <div className="min-w-[180px] flex-1">
+          <p className="text-[12px] text-white/45">Goal check</p>
+          <p className="text-2xl font-bold text-white/95 leading-tight">
             {hitRate != null ? <>{hitRate}% <span className="text-sm font-medium text-white/40">hit expectations</span></> : "—"}
           </p>
           <p className="text-[11px] text-white/35 mt-0.5">

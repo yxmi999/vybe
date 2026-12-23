@@ -41,7 +41,7 @@ export default function AccountTile({
           <BrandIcon platform={platform} size={17} />
         </span>
         <span className="min-w-0 flex-1">
-          <span className="block text-[13px] font-semibold text-white/85 truncate">@{username}</span>
+          <span className="block text-[13px] font-semibold text-white/85 truncate">@{username.replace(/^@/, "")}</span>
           <span className="block text-[11px] text-white/35 truncate">
             {PLATFORM_LABEL[platform] ?? platform} · {format ?? PLATFORM_FORMAT[platform] ?? "Post"}
           </span>

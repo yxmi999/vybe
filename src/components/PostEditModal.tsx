@@ -167,7 +167,7 @@ export default function PostEditModal({ post, username, onClose, onChanged }: {
             <div className="flex flex-wrap items-center gap-2" role="alert">
               <p className="text-[13px] text-white/80 mr-auto">
                 {confirming === "discard" ? "Close without saving your changes?"
-                  : confirming === "now" ? `Post to @${username ?? "this account"} right now?`
+                  : confirming === "now" ? `Post to @${username?.replace(/^@/, "") ?? "this account"} right now?`
                     : post.status === "published" ? "Remove this from Vybe? It stays up on the platform." : "Delete this post for good?"}
               </p>
               <button type="button" className={quiet} onClick={() => setConfirming(null)}>Cancel</button>

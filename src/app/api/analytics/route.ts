@@ -1,9 +1,9 @@
 import { NextRequest, NextResponse } from "next/server";
 import { db } from "@/lib/db";
 import { analytics, posts, accounts, publicAccountColumns } from "@/lib/schema";
-import { eq, and, desc, inArray } from "drizzle-orm";
+import { eq, and, desc } from "drizzle-orm";
 import { getServerSession } from "@/lib/auth";
-import { fetchPostMetrics, upsertPostMetrics } from "@/lib/post-metrics";
+import { refreshPosts } from "@/lib/post-metrics";
 import { parseDbTime } from "@/lib/auto-reply";
 
 export async function GET() {
@@ -28,55 +28,45 @@ export async function GET() {
   return NextResponse.json(deduped);
 }
 
-// ?maxAgeMinutes=N skips posts whose metrics were fetched within the last N
-// minutes — used by the automatic refresh on page entry to spare API quota.
-// Without it (the "Refresh Metrics" button) every published post is re-read.
+export const maxDuration = 60;
+const TIME_LIMIT_MS = 45_000;
+const SETTLED_DAYS = 30;
+
+// ?maxAgeMinutes=N skips posts read within the last N minutes (12 hours once a
+// post is over 30 days old and barely moves). Used by the automatic refresh on
+// page entry to spare API quota. Without it every published post is re-read.
 export async function POST(req: NextRequest) {
   const session = await getServerSession();
   if (!session) return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
 
-  const maxAgeMinutes = Number(req.nextUrl.searchParams.get("maxAgeMinutes"));
+  const started = Date.now();
+  const maxAgeMinutes = Number(req.nextUrl.searchParams.get("maxAgeMinutes")) || 0;
 
   const published = await db
-    .select({ post: posts, account: accounts })
+    .select({ post: { id: posts.id, platformPostId: posts.platformPostId, publishedAt: posts.publishedAt }, account: accounts, fetchedAt: analytics.fetchedAt })
     .from(posts)
     .innerJoin(accounts, and(eq(posts.accountId, accounts.id), eq(accounts.userId, session.userId)))
+    .leftJoin(analytics, eq(analytics.postId, posts.id))
     .where(eq(posts.status, "published"));
 
-  const lastFetched = new Map<number, number>();
-  if (maxAgeMinutes > 0) {
-    const ids = published.map(({ post }) => post.id);
-    if (ids.length) {
-      const fetched = await db
-        .select({ postId: analytics.postId, fetchedAt: analytics.fetchedAt })
-        .from(analytics)
-        .where(inArray(analytics.postId, ids));
-      for (const { postId, fetchedAt } of fetched) {
-        if (postId == null) continue;
-        lastFetched.set(postId, Math.max(lastFetched.get(postId) ?? 0, parseDbTime(fetchedAt)));
-      }
-    }
+  const due = new Map<number, (typeof published)[number]>();
+  const fresh = new Set<number>();
+  for (const row of published) {
+    const { post, account, fetchedAt } = row;
+    if (!post.platformPostId || !account.accessToken) continue; // disconnected: keep the last known numbers
+    const settled = started - parseDbTime(post.publishedAt) > SETTLED_DAYS * 86_400_000;
+    const maxAge = maxAgeMinutes > 0 ? (settled ? Math.max(maxAgeMinutes, 720) : maxAgeMinutes) * 60_000 : 0;
+    if (maxAge && started - parseDbTime(fetchedAt) < maxAge) fresh.add(post.id);
+    due.set(post.id, row);
   }
-  const cutoff = Date.now() - maxAgeMinutes * 60_000;
+  for (const id of fresh) due.delete(id);
+  // Newest first, so running out of time costs the least.
+  const rows = [...due.values()].sort((a, b) => parseDbTime(b.post.publishedAt) - parseDbTime(a.post.publishedAt));
+  const result = await refreshPosts(rows, started + TIME_LIMIT_MS);
 
-  const errors: string[] = [];
-  let refreshed = 0;
-
-  for (const { post, account } of published) {
-    if (!post.platformPostId) continue;
-    if (maxAgeMinutes > 0 && (lastFetched.get(post.id) ?? 0) > cutoff) continue;
-
-    try {
-      const metrics = await fetchPostMetrics(account, post.platformPostId);
-      if (!metrics) continue;
-      await upsertPostMetrics(post.id, metrics);
-      refreshed++;
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      errors.push(`Post ${post.id} (${account.platform}): ${msg}`);
-      console.error("[analytics refresh]", `post=${post.id}`, `platform=${account.platform}`, msg);
-    }
-  }
-
-  return NextResponse.json({ ok: true, refreshed, errors: errors.length ? errors : undefined });
+  return NextResponse.json({
+    ok: true, ...result,
+    // Published, but the platform never told us which video it became (TikTok drafts).
+    untracked: published.filter(({ post }) => !post.platformPostId).length,
+  });
 }

@@ -4,19 +4,12 @@
 import { useState } from "react";
 import { Plus, Star, Trash2, Pencil, Check, X, Loader2, Target, ChevronDown } from "lucide-react";
 import { CURRENCIES, formatMoney, viewsToQualify, type CampaignLike } from "@/lib/campaigns";
-import { GOAL_METRICS, parseCampaignGoals, isPercentMetric, type GoalMetric } from "@/lib/performance";
+import { GOAL_METRICS, parseCampaignGoals, isPercentMetric, parseAmount, type GoalMetric } from "@/lib/performance";
 
 export type Campaign = CampaignLike & { createdAt?: string | null };
 
 type Draft = { name: string; cpm: string; minPayout: string; maxPayout: string; currency: string; goals: Partial<Record<GoalMetric, string>> };
 const emptyDraft: Draft = { name: "", cpm: "", minPayout: "", maxPayout: "", currency: "USD", goals: {} };
-
-// "12K" / "1.5M" / "2,5" → number; "" → 0 (= no goal).
-function parseAmount(s?: string): number {
-  const m = (s ?? "").trim().replace(/[\s%$]/g, "").replace(",", ".").match(/^(\d*\.?\d+)([kKmM]?)$/);
-  if (!m) return 0;
-  return Number(m[1]) * (m[2].toLowerCase() === "m" ? 1e6 : m[2].toLowerCase() === "k" ? 1e3 : 1);
-}
 
 function goalSummary(raw: string | null | undefined, currency: string): string | null {
   const g = parseCampaignGoals(raw);
@@ -29,7 +22,7 @@ function goalSummary(raw: string | null | undefined, currency: string): string |
 }
 
 function GoalFields({ draft, setDraft }: { draft: Draft; setDraft: (d: Draft) => void }) {
-  const count = Object.values(draft.goals).filter((v) => parseAmount(v) > 0).length;
+  const count = Object.values(draft.goals).filter((v) => (parseAmount(v) ?? 0) > 0).length;
   const [open, setOpen] = useState(count > 0);
   return (
     <div className="rounded-lg border border-white/[0.06] bg-white/[0.02]">
@@ -108,14 +101,21 @@ function DraftFields({ draft, setDraft }: { draft: Draft; setDraft: (d: Draft) =
   );
 }
 
-const toBody = (d: Draft) => ({
-  goals: Object.fromEntries(Object.entries(d.goals).map(([k, v]) => [k, parseAmount(v)])),
-  name: d.name,
-  cpm: d.cpm.replace(",", "."),
-  minPayout: d.minPayout.trim() === "" ? null : d.minPayout.replace(",", "."),
-  maxPayout: d.maxPayout.trim() === "" ? null : d.maxPayout.replace(",", "."),
-  currency: d.currency,
-});
+function toBody(d: Draft) {
+  const read = (label: string, v = "") => {
+    const n = parseAmount(v);
+    if (n == null) throw new Error(`${label}: “${v}” isn't a number.`);
+    return n;
+  };
+  return {
+    goals: Object.fromEntries(GOAL_METRICS.map((m) => [m.key, read(`${m.label} goal`, d.goals[m.key])])),
+    name: d.name,
+    cpm: read("CPM", d.cpm),
+    minPayout: read("Min payout", d.minPayout) || null,
+    maxPayout: read("Max per video", d.maxPayout) || null,
+    currency: d.currency,
+  };
+}
 
 export function CampaignManager({ campaigns, onChange, revenueByCampaign, videosByCampaign }: {
   campaigns: Campaign[];
@@ -138,7 +138,7 @@ export function CampaignManager({ campaigns, onChange, revenueByCampaign, videos
 
   async function add(e: React.FormEvent) {
     e.preventDefault();
-    if (await run("add", () => send("/api/campaigns", "POST", toBody(draft)))) setDraft(emptyDraft);
+    if (await run("add", async () => send("/api/campaigns", "POST", toBody(draft)))) setDraft(emptyDraft);
   }
 
   return (
@@ -159,7 +159,7 @@ export function CampaignManager({ campaigns, onChange, revenueByCampaign, videos
                   <X size={12} /> Cancel
                 </button>
                 <button type="button" disabled={busy !== null}
-                  onClick={async () => { if (await run(`edit${c.id}`, () => send(`/api/campaigns/${c.id}`, "PATCH", toBody(editDraft)))) setEditingId(null); }}
+                  onClick={async () => { if (await run(`edit${c.id}`, async () => send(`/api/campaigns/${c.id}`, "PATCH", toBody(editDraft)))) setEditingId(null); }}
                   className="flex items-center gap-1 px-3 py-1.5 rounded-lg text-xs font-semibold bg-violet-600 hover:bg-violet-500 text-white disabled:opacity-50">
                   {busy === `edit${c.id}` ? <Loader2 size={12} className="animate-spin" /> : <Check size={12} />} Save
                 </button>

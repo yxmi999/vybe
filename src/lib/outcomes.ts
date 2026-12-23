@@ -7,7 +7,7 @@
 import { db } from "./db";
 import { posts, accounts, analytics } from "./schema";
 import { eq, and, desc, inArray } from "drizzle-orm";
-import { fetchPostMetrics, upsertPostMetrics } from "./post-metrics";
+import { refreshPosts } from "./post-metrics";
 
 // Only chase metrics for posts young enough to still be moving.
 const TRACK_WINDOW_DAYS = 30;
@@ -62,19 +62,10 @@ export async function refreshAutoPilotOutcomes(limit = 20): Promise<{ refreshed:
       .where(inArray(analytics.postId, candidates.map(({ post }) => post.id)));
     const lastFetch = new Map(existing.map((r) => [r.postId, r.fetchedAt ?? ""]));
 
-    for (const { post, account } of candidates) {
-      if (refreshed + errors >= limit) break;
-      if ((lastFetch.get(post.id) ?? "") >= staleBefore) continue; // fresh enough
-      try {
-        const metrics = await fetchPostMetrics(account, post.platformPostId!);
-        if (!metrics) continue;
-        await upsertPostMetrics(post.id, metrics);
-        refreshed++;
-      } catch (err) {
-        errors++;
-        console.error(`[outcomes] post ${post.id} (${account.platform}):`, err instanceof Error ? err.message : err);
-      }
-    }
+    const due = candidates.filter(({ post }) => (lastFetch.get(post.id) ?? "") < staleBefore)
+      .sort(() => Math.random() - 0.5).slice(0, limit); // random: posts that keep failing mustn't block the rest
+    const r = await refreshPosts(due);
+    refreshed = r.refreshed; errors = r.problems.length;
   } catch (err) {
     console.error("[outcomes] refresh failed:", err instanceof Error ? err.message : err);
   }

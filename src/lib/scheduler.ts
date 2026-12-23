@@ -6,7 +6,8 @@ import * as instagram from "./platforms/instagram";
 import * as twitter from "./platforms/twitter";
 import * as tiktok from "./platforms/tiktok";
 import * as youtube from "./platforms/youtube";
-import { getFreshInstagramToken, instagramErrorMessage } from "./instagram-account";
+import { getFreshInstagramToken, instagramErrorMessage, isInstagramRevoked } from "./instagram-account";
+import { getFreshTwitterToken, getFreshYoutubeToken, markConnectionDead } from "./account-tokens";
 import { getTiktokAccount, tiktokErrorMessage } from "./tiktok-account";
 import { resolveToTempFile } from "./storage";
 import os from "os";
@@ -54,42 +55,6 @@ async function withRetry<T>(fn: () => Promise<T>, retries = 3, delayMs = 2000): 
     }
   }
   throw lastErr;
-}
-
-async function getFreshTwitterToken(account: typeof accounts.$inferSelect): Promise<string> {
-  const expiresAt = account.tokenExpiry ?? 0;
-  const now = Math.floor(Date.now() / 1000);
-  if (expiresAt - now > 300) return account.accessToken;
-
-  if (!account.refreshToken) {
-    throw new Error("Twitter token expired and no refresh token available. Please reconnect your Twitter account.");
-  }
-
-  const tokens = await twitter.refreshAccessToken(account.refreshToken);
-  await db.update(accounts).set({
-    accessToken: tokens.access_token,
-    ...(tokens.refresh_token ? { refreshToken: tokens.refresh_token } : {}),
-    tokenExpiry: now + (tokens.expires_in ?? 7200),
-  }).where(eq(accounts.id, account.id));
-
-  return tokens.access_token;
-}
-
-async function getFreshYoutubeToken(account: typeof accounts.$inferSelect): Promise<string> {
-  // Refresh if token expires within the next 5 minutes
-  const expiresAt = account.tokenExpiry ?? 0;
-  const now = Math.floor(Date.now() / 1000);
-  if (expiresAt - now > 300) return account.accessToken;
-
-  if (!account.refreshToken) throw new Error("YouTube token expired and no refresh token available. Please reconnect your YouTube account.");
-
-  const tokens = await youtube.refreshAccessToken(account.refreshToken);
-  await db.update(accounts).set({
-    accessToken: tokens.access_token,
-    tokenExpiry: now + (tokens.expires_in ?? 3600),
-  }).where(eq(accounts.id, account.id));
-
-  return tokens.access_token;
 }
 
 type PostRow = typeof posts.$inferSelect;
@@ -147,6 +112,13 @@ export async function publishPostNow(postId: number): Promise<PostRow | null> {
 
 async function publishClaimed(post: PostRow, account: AccountRow) {
     try {
+      // Fails with a reason (and a retry on the dashboard) rather than waiting:
+      // held posts would all go out at once when the account comes back.
+      if (account.isActive === false) {
+        throw new Error(account.accessToken
+          ? `@${account.username.replace(/^@/, "")} is paused. Resume it on the Accounts page, then post this again.`
+          : `@${account.username.replace(/^@/, "")} is disconnected. Reconnect it on the Accounts page, then post this again.`);
+      }
       const mediaUrls: string[] = post.mediaUrls ? JSON.parse(post.mediaUrls) : [];
       let platformPostId: string | null = null;
       let metaPatch: Record<string, unknown> | null = null;
@@ -189,6 +161,7 @@ async function publishClaimed(post: PostRow, account: AccountRow) {
             mediaUrls: media,
           });
         } catch (err) {
+          if (isInstagramRevoked(err)) await markConnectionDead(account);
           throw new Error(instagramErrorMessage(err));
         }
       } else if (account.platform === "tiktok") {

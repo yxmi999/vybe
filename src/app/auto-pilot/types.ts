@@ -12,7 +12,7 @@ export type Pilot = {
   /** Usernames of target accounts that are no longer connected. */
   disconnected?: string[];
 };
-export type Account = { id: number; platform: string; username: string; isActive?: boolean | null };
+export type Account = { id: number; platform: string; username: string; isActive?: boolean | null; needsReconnect?: boolean };
 export type CampaignOption = { id: number; name: string; cpm: number; currency: string; isDefault: boolean | null };
 export type ChannelInfo = {
   login: string; displayName: string; avatar: string;

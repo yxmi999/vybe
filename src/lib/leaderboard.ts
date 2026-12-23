@@ -18,7 +18,7 @@ import { client } from "./db";
 import { db } from "./db";
 import { accounts, posts } from "./schema";
 import { eq, inArray } from "drizzle-orm";
-import { fetchPostMetrics, upsertPostMetrics } from "./post-metrics";
+import { refreshPosts } from "./post-metrics";
 
 const REFRESH_WINDOW_DAYS = 45;
 const REFRESH_MIN_HOURS = 6;
@@ -173,7 +173,7 @@ export async function getMyLeaderboardVideos(userId: number, period: Period) {
 
 /**
  * Pull fresh view counts for leaderboard-eligible posts published in the last
- * REFRESH_WINDOW_DAYS, at most every REFRESH_MIN_HOURS each, stalest first.
+ * REFRESH_WINDOW_DAYS, at most every REFRESH_MIN_HOURS each.
  * Called from the crons; never throws.
  */
 export async function refreshLeaderboardMetrics(limit = 40): Promise<{ refreshed: number; errors: number }> {
@@ -187,7 +187,7 @@ export async function refreshLeaderboardMetrics(limit = 40): Promise<{ refreshed
                AND COALESCE(p.published_at, p.scheduled_at) >= ?
                AND EXISTS (SELECT 1 FROM watermarked_exports w WHERE w.user_id = a.user_id AND instr(p.media_urls, w.url) > 0)
                AND COALESCE((SELECT MAX(an.fetched_at) FROM analytics an WHERE an.post_id = p.id), '') < ?
-             ORDER BY COALESCE((SELECT MAX(an.fetched_at) FROM analytics an WHERE an.post_id = p.id), '') ASC
+             ORDER BY RANDOM() -- not stalest first: posts that keep failing would block the rest
              LIMIT ?`,
       args: [since, staleBefore, limit],
     });
@@ -200,17 +200,8 @@ export async function refreshLeaderboardMetrics(limit = 40): Promise<{ refreshed
       .innerJoin(accounts, eq(posts.accountId, accounts.id))
       .where(inArray(posts.id, ids));
 
-    for (const { post, account } of rows) {
-      try {
-        const metrics = await fetchPostMetrics(account, post.platformPostId!);
-        if (!metrics) continue;
-        await upsertPostMetrics(post.id, metrics);
-        refreshed++;
-      } catch (err) {
-        errors++;
-        console.error(`[leaderboard] post ${post.id} (${account.platform}):`, err instanceof Error ? err.message : err);
-      }
-    }
+    const r = await refreshPosts(rows);
+    refreshed = r.refreshed; errors = r.problems.length;
   } catch (err) {
     console.error("[leaderboard] refresh failed:", err instanceof Error ? err.message : err);
   }

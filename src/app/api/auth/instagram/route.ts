@@ -21,7 +21,8 @@ export async function GET(req: NextRequest) {
   const oauthError = searchParams.get("error");
   const parsedForError = rawState ? decodeState(rawState, "instagram") : null;
 
-  if (!code) {
+  // Cancelling comes back with an error and no code: don't start over.
+  if (!code && !oauthError) {
     const client: OAuthClient = searchParams.get("client") === "mobile" ? "mobile" : "web";
     const session = await getServerSession();
     if (!session) {
@@ -52,7 +53,7 @@ export async function GET(req: NextRequest) {
   }
 
   const parsed = rawState ? decodeState(rawState, "instagram") : null;
-  if (!parsed) {
+  if (!parsed || !code) {
     return NextResponse.redirect(`${APP_URL}/accounts?error=instagram&detail=invalid_state`);
   }
   if (await stateOwnerMismatch(parsed.userId)) {
@@ -110,7 +111,7 @@ export async function GET(req: NextRequest) {
       }
     }
 
-    return NextResponse.redirect(accountsRedirect(parsed.client, APP_URL, "connected=instagram"));
+    return NextResponse.redirect(accountsRedirect(parsed.client, APP_URL, `connected=instagram&name=${encodeURIComponent(profiles.map((p) => p.username).join(", @"))}`));
   } catch (err: unknown) {
     const detail = (err as { response?: { data?: unknown } })?.response?.data;
     console.error("[instagram oauth] callback error:", detail ?? err);

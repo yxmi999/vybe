@@ -205,7 +205,7 @@ export default function CalendarPage() {
                         onDragStart={(e) => { e.dataTransfer.effectAllowed = "move"; e.dataTransfer.setData("text/plain", String(post.id)); setDragId(post.id); }}
                         onDragEnd={() => { setDragId(null); setOverDay(null); }}
                         onClick={(e) => { e.stopPropagation(); setSelected(day); setOpenId(post.id); }}
-                        title={`${tone(post.status).label} · @${account?.username ?? "unknown"} · ${nameOf(post)}`}
+                        title={`${tone(post.status).label} · @${account?.username.replace(/^@/, "") ?? "unknown"} · ${nameOf(post)}`}
                         className={cn("w-full flex items-center gap-1.5 px-1.5 py-1 rounded-md text-left text-[11px] leading-tight hover:brightness-125 transition", tone(post.status).chip,
                           movable(post.status) && "cursor-grab active:cursor-grabbing", dragId === post.id && "opacity-40")}>
                         <BrandIcon platform={post.platform} size={11} className="flex-shrink-0" />
@@ -246,7 +246,7 @@ export default function CalendarPage() {
                       <span className="flex-1 min-w-0">
                         <span className="block text-sm text-white/85 truncate">{nameOf(post)}</span>
                         <span className={cn("block text-[12px] truncate", post.status === "failed" ? "text-red-300/90" : "text-white/50")}>
-                          {post.status === "failed" && post.errorMessage ? post.errorMessage : `@${account?.username ?? "unknown"}`}
+                          {post.status === "failed" && post.errorMessage ? post.errorMessage : `@${account?.username.replace(/^@/, "") ?? "unknown"}`}
                         </span>
                       </span>
                       <span className={cn("text-[11px] px-2 py-0.5 rounded-full font-medium flex-shrink-0", tone(post.status).chip)}>{tone(post.status).label}</span>

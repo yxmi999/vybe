@@ -1,5 +1,5 @@
 "use client";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { X, ArrowRight, AlertTriangle, CheckCircle2, Circle, ChevronDown, Lightbulb } from "lucide-react";
 import { BrandIcon } from "@/components/BrandIcon";
 
@@ -64,6 +64,11 @@ export default function MetaConnectGuide({ authUrl, errorDetail, onClose }: {
 }) {
   const [checked, setChecked] = useState<boolean[]>(() => STEPS.map(() => false));
   const [openFaq, setOpenFaq] = useState<number | null>(null);
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => { if (e.key === "Escape") onClose(); };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [onClose]);
   const known = matchMetaError(errorDetail ?? null);
   const done = checked.filter(Boolean).length;
   // Step 3 is conditional, so it isn't required to continue.

@@ -174,17 +174,17 @@ export async function uploadMedia(accessToken: string, data: Buffer, mimeType: s
   return id;
 }
 
-export async function getTweetMetrics(accessToken: string, tweetId: string) {
-  const res = await axios.get(`${BASE}/tweets/${tweetId}`, {
-    params: { "tweet.fields": "public_metrics" },
+/** Numbers for up to 100 posts. Deleted posts are left out. */
+export async function getTweetMetrics(accessToken: string, tweetIds: string[]) {
+  const res = await axios.get<{ data?: { id: string; public_metrics: Record<string, number> }[] }>(`${BASE}/tweets`, {
+    params: { ids: tweetIds.join(","), "tweet.fields": "public_metrics" },
     headers: { Authorization: `Bearer ${accessToken}` },
   });
-  const m = res.data.data.public_metrics;
-  return {
-    likes: m.like_count,
-    comments: m.reply_count,
-    shares: m.retweet_count,
+  return new Map((res.data.data ?? []).map(({ id, public_metrics: m }) => [id, {
+    likes: m.like_count ?? 0,
+    comments: m.reply_count ?? 0,
+    shares: m.retweet_count ?? 0,
     impressions: m.impression_count ?? 0,
     reach: m.impression_count ?? 0,
-  };
+  }]));
 }

@@ -147,7 +147,7 @@ function RuleForm({ accounts, initial, editing, onCancel, onSaved }: {
     <div className="mb-6 bg-d12 border border-violet-500/20 rounded-2xl overflow-hidden">
       <div className="px-5 py-3.5 border-b border-white/[0.05] flex items-center gap-2">
         {editing ? <Pencil size={14} className="text-violet-400" /> : <Plus size={14} className="text-violet-400" />}
-        <span className="text-sm font-semibold text-white/70">{editing ? `Edit rule · @${editing.account?.username}` : "New auto-reply rule"}</span>
+        <span className="text-sm font-semibold text-white/70">{editing ? `Edit rule · @${editing.account?.username.replace(/^@/, "")}` : "New auto-reply rule"}</span>
       </div>
 
       <div className="px-5 py-5 space-y-5">
@@ -155,13 +155,13 @@ function RuleForm({ accounts, initial, editing, onCancel, onSaved }: {
           <div>
             <label className="text-xs font-medium text-white/40 block mb-1.5" htmlFor="rule-account">Account</label>
             {editing ? (
-              <div className={`${inputCls} text-white/50`}>@{editing.account?.username} ({editing.account?.platform})</div>
+              <div className={`${inputCls} text-white/50`}>@{editing.account?.username.replace(/^@/, "")} ({editing.account?.platform})</div>
             ) : (
               <select id="rule-account" className={inputCls} value={form.accountId} onChange={(e) => setForm((f) => ({ ...f, accountId: e.target.value }))}>
                 <option value="">Select account…</option>
                 {accounts.map((a) => (
                   <option key={a.id} value={a.id} disabled={!supported(a.platform)} className="bg-d12">
-                    @{a.username} ({a.platform}){supported(a.platform) ? "" : " — not supported yet"}
+                    @{a.username.replace(/^@/, "")} ({a.platform}){supported(a.platform) ? "" : " — not supported yet"}
                   </option>
                 ))}
               </select>
@@ -279,7 +279,7 @@ function RuleTester({ rules }: { rules: AutoResponse[] }) {
         {accountsWithRules.length > 1 && (
           <select className={`${inputCls} sm:w-44`} value={accountId} onChange={(e) => setAccountId(e.target.value ? Number(e.target.value) : "")} aria-label="Account to test">
             <option value="" className="bg-d12">All accounts</option>
-            {accountsWithRules.map(([id, a]) => <option key={id} value={id} className="bg-d12">@{a?.username}</option>)}
+            {accountsWithRules.map(([id, a]) => <option key={id} value={id} className="bg-d12">@{a?.username.replace(/^@/, "")}</option>)}
           </select>
         )}
         <input className={inputCls} value={text} onChange={(e) => setText(e.target.value)} placeholder="e.g. what's the price of this?" aria-label="Sample comment" />
@@ -289,7 +289,7 @@ function RuleTester({ rules }: { rules: AutoResponse[] }) {
           {rule ? (
             <>
               <p className="text-emerald-300/90 font-medium mb-1">
-                Answered by @{rule.account?.username} · {parseKeywords(rule.triggerKeyword).length ? `keywords: ${parseKeywords(rule.triggerKeyword).join(", ")}` : "catch-all rule"}
+                Answered by @{rule.account?.username.replace(/^@/, "")} · {parseKeywords(rule.triggerKeyword).length ? `keywords: ${parseKeywords(rule.triggerKeyword).join(", ")}` : "catch-all rule"}
               </p>
               <p className="text-white/60 flex gap-1.5"><CornerDownRight size={12} className="mt-0.5 flex-shrink-0 text-white/25" />
                 {renderReply(pickVariant(rule.responseTemplate, text), { name: "@viewer" })}
@@ -354,7 +354,7 @@ export default function ResponsesPage() {
   function closeForm() { setFormOpen(false); setEditing(null); }
 
   async function remove(r: AutoResponse) {
-    if (!confirm(`Delete this rule for @${r.account?.username}? Its reply history stays in Activity.`)) return;
+    if (!confirm(`Delete this rule for @${r.account?.username.replace(/^@/, "")}? Its reply history stays in Activity.`)) return;
     setResponses((prev) => prev.filter((x) => x.id !== r.id));
     await fetch("/api/responses", { method: "DELETE", body: JSON.stringify({ id: r.id }), headers: { "Content-Type": "application/json" } });
   }
@@ -556,7 +556,7 @@ export default function ResponsesPage() {
                 <div key={a.id} className={`px-5 py-3.5 space-y-1.5 ${i ? "border-t border-white/[0.04]" : ""}`}>
                   <div className="flex items-center gap-2 text-[11px] text-white/30">
                     <span className={`w-1.5 h-1.5 rounded-full ${pc.dot}`} />
-                    <span className="text-white/50">@{a.username}</span>
+                    <span className="text-white/50">@{a.username.replace(/^@/, "")}</span>
                     {a.postContent && <span className="truncate">on &ldquo;{a.postContent}&rdquo;</span>}
                     <span className="ml-auto flex-shrink-0">{ago(a.createdAt)}</span>
                     <span className={`flex-shrink-0 text-[10px] px-1.5 py-px rounded border ${
