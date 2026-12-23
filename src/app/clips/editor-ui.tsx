@@ -93,8 +93,10 @@ export function Section({
       <div
         role="button"
         tabIndex={0}
+        aria-expanded={isOpen}
         onClick={toggle}
-        onKeyDown={(e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); toggle(); } }}
+        // stopPropagation: Space here must not also play/pause the video
+        onKeyDown={(e) => { if (e.target === e.currentTarget && (e.key === "Enter" || e.key === " ")) { e.preventDefault(); e.stopPropagation(); toggle(); } }}
         className="w-full flex items-center gap-2.5 px-4 py-3 cursor-pointer hover:bg-white/[0.03] focus-visible:outline-none focus-visible:bg-white/[0.04] transition-all duration-200 ease-out group select-none"
       >
         <span className="relative flex-shrink-0">
@@ -120,6 +122,7 @@ export function Section({
         />
       </div>
       <div
+        inert={!isOpen}
         className="overflow-hidden transition-all duration-300 ease-out"
         style={{ maxHeight: isOpen ? 3000 : 0, opacity: isOpen ? 1 : 0 }}
       >

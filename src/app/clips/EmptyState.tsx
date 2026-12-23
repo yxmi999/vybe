@@ -2,7 +2,7 @@
 // Drop-target empty state shown before a clip is loaded.
 import { useState } from "react";
 import Link from "next/link";
-import { Loader2, UploadCloud, Link2, Wand2, ArrowRight, Sparkles, Captions, Crop, Scissors } from "lucide-react";
+import { Loader2, UploadCloud, Link2, Wand2, ArrowRight, Sparkles, Captions, Crop, Scissors, Film, X } from "lucide-react";
 
 const SOURCES = [
   { label: "Twitch", dot: "bg-purple-500" },
@@ -20,7 +20,20 @@ const NEXT = [
   { icon: Scissors, label: "Cut dead air" },
 ];
 
-export function EmptyState({ fetching, onFile, onBrowse }: {
+type DraftInfo = { id: string; title: string; thumbnailUrl: string; duration: number; savedAt: number };
+
+function ago(ms: number): string {
+  const min = Math.max(0, Math.round((Date.now() - ms) / 60_000));
+  if (min < 1) return "just now";
+  if (min < 60) return `${min} min ago`;
+  const h = Math.round(min / 60);
+  return h < 24 ? `${h} h ago` : `${Math.round(h / 24)} d ago`;
+}
+
+export function EmptyState<D extends DraftInfo>({ fetching, onFile, onBrowse, drafts, onOpenDraft, onDeleteDraft }: {
+  drafts: D[];
+  onOpenDraft: (d: D) => void;
+  onDeleteDraft: (id: string) => void;
   fetching: boolean;
   onFile: (f: File) => void;
   onBrowse: () => void;
@@ -61,6 +74,41 @@ export function EmptyState({ fetching, onFile, onBrowse }: {
             Paste a link in the bar above, or bring your own video. AI can take it from there.
           </p>
         </div>
+
+        {/* Autosaved projects */}
+        {drafts.length > 0 && (
+          <section className="anim-rise mb-5" aria-label="Unfinished edits">
+            <h2 className="text-[14px] font-semibold text-white/80 mb-2.5">Continue editing</h2>
+            <ul className="grid sm:grid-cols-2 gap-2.5">
+              {drafts.map((d) => (
+                <li key={d.id} className="relative">
+                  <button type="button" onClick={() => onOpenDraft(d)}
+                    className="w-full flex items-center gap-3 rounded-xl border border-white/[0.08] bg-white/[0.03] p-2.5 pr-11 text-left transition-colors
+                      hover:border-violet-500/45 hover:bg-violet-500/[0.07] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-violet-500/50">
+                    <span className="relative w-16 h-10 flex-shrink-0 rounded-lg overflow-hidden bg-white/[0.06] flex items-center justify-center">
+                      <Film size={15} className="text-white/35" />
+                      {d.thumbnailUrl && (
+                        // eslint-disable-next-line @next/next/no-img-element
+                        <img src={d.thumbnailUrl} alt="" onError={(e) => { e.currentTarget.style.display = "none"; }}
+                          className="absolute inset-0 w-full h-full object-cover" />
+                      )}
+                    </span>
+                    <span className="min-w-0">
+                      <span className="block truncate text-[13px] font-medium text-white/85">{d.title}</span>
+                      <span className="block text-[12px] text-white/45 tabular-nums">
+                        {Math.floor(d.duration / 60)}:{String(Math.floor(d.duration % 60)).padStart(2, "0")} · edited {ago(d.savedAt)}
+                      </span>
+                    </span>
+                  </button>
+                  <button type="button" onClick={() => onDeleteDraft(d.id)} aria-label={`Discard ${d.title}`} title="Discard"
+                    className="absolute right-1.5 top-1/2 -translate-y-1/2 w-9 h-9 flex items-center justify-center rounded-lg text-white/35 hover:text-white hover:bg-white/[0.08] transition-colors">
+                    <X size={14} />
+                  </button>
+                </li>
+              ))}
+            </ul>
+          </section>
+        )}
 
         {/* Drop zone */}
         <button type="button" onClick={onBrowse}
