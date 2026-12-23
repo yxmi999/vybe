@@ -5,6 +5,7 @@ import os from "os";
 import { storeTempFile } from "@/lib/storage";
 import { parseRumbleUrl } from "@/lib/rumble";
 import { getServerSession } from "@/lib/auth";
+import { inspectYtDlpError } from "@/lib/ytdlp-error";
 import { checkClipQuota, quotaBody, recordClip } from "@/lib/plan";
 import {
   extractTwitchVodSection, extractKickVodSection, extractYoutubeVodSection, extractRumbleVodSection,
@@ -136,7 +137,9 @@ async function fetchMetaWithYtDlp<P extends "youtube" | "tiktok" | "instagram" |
   } catch (err) {
     const e = err as { stderr?: string; message?: string };
     const detail = (e.stderr || e.message || String(err)).split("\n").filter(Boolean).slice(0, 3).join(" | ");
-    if (/login required|sign in|private/i.test(detail)) {
+    const { kind, blockMessage } = inspectYtDlpError(`${platform} info`, err);
+    if (blockMessage) throw new Error(blockMessage);
+    if (kind === "private") {
       throw new Error("This video is private or requires login. Only public content can be downloaded.");
     }
     throw new Error(`Could not fetch video info: ${detail}`);
@@ -173,7 +176,9 @@ async function fetchAndDownloadWithYtDlp(url: string, platform: "youtube" | "tik
   } catch (err) {
     const e = err as { stderr?: string; message?: string };
     const detail = (e.stderr || e.message || String(err)).split("\n").filter(Boolean).slice(0, 3).join(" | ");
-    if (/login required|sign in|private/i.test(detail)) {
+    const { kind, blockMessage } = inspectYtDlpError(`${platform} info`, err);
+    if (blockMessage) throw new Error(blockMessage);
+    if (kind === "private") {
       throw new Error("This video is private or requires login. Only public content can be downloaded.");
     }
     throw new Error(`Could not fetch video info: ${detail}`);
@@ -202,7 +207,8 @@ async function fetchAndDownloadWithYtDlp(url: string, platform: "youtube" | "tik
   } catch (err) {
     const e = err as { stderr?: string; message?: string };
     const detail = (e.stderr || e.message || String(err)).split("\n").filter(Boolean).slice(0, 3).join(" | ");
-    throw new Error(`Could not download video: ${detail}`);
+    const { blockMessage } = inspectYtDlpError(`${platform} download`, err);
+    throw new Error(blockMessage ?? `Could not download video: ${detail}`);
   }
 
   // Step 3: find file (yt-dlp may add/change extension)

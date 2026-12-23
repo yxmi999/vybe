@@ -10,6 +10,7 @@ import { storeTempFile } from "./storage";
 import { withRenderSlot } from "./render-gate";
 import { KICK_UA, kickFetchText, getKickPlayback } from "./kick";
 import { getVideoInfo as getYoutubeInfo } from "./youtube";
+import { inspectYtDlpError } from "./ytdlp-error";
 import { getRumbleVideoInfo, getRumbleMediaUrls } from "./rumble";
 
 // eslint-disable-next-line @typescript-eslint/no-require-imports
@@ -460,7 +461,8 @@ export async function extractYoutubeVodSection(videoId: string, startSec: number
     } catch (err) {
       const e = err as { stderr?: string; message?: string };
       const d = (e.stderr || e.message || String(err)).split("\n").filter(Boolean).slice(0, 3).join(" | ");
-      throw new Error(`Could not cut this YouTube section: ${d}`);
+      const { blockMessage } = inspectYtDlpError("youtube section", err);
+      throw new Error(blockMessage ?? `Could not cut this YouTube section: ${d}`);
     }
   }
 

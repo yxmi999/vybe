@@ -8,6 +8,7 @@
 import path from "path";
 import os from "os";
 import { isHype, matchesKeywords, cleanMessage } from "./chat-highlights";
+import { inspectYtDlpError } from "./ytdlp-error";
 
 // yt-dlp-exec uses __dirname internally, which Next.js's bundler rewrites and
 // breaks. Use the `create` factory with an explicit cwd-based path instead —
@@ -122,6 +123,8 @@ export async function listChannelVideos(
     })) as FlatPlaylist;
   } catch (err) {
     const d = detail(err);
+    const { blockMessage } = inspectYtDlpError("youtube channel", err);
+    if (blockMessage) throw new Error(blockMessage);
     if (/does not exist|not found|404|unable to (recognize|download)/i.test(d)) return null;
     throw new Error(`Could not load that YouTube channel: ${d}`);
   }
@@ -186,10 +189,12 @@ export async function getVideoInfo(videoId: string): Promise<YoutubeVideoMeta> {
     })) as VideoInfo;
   } catch (err) {
     const d = detail(err);
-    if (/private|members-only|sign in|login required/i.test(d)) {
+    const { kind, blockMessage } = inspectYtDlpError("youtube info", err);
+    if (blockMessage) throw new Error(blockMessage);
+    if (kind === "private") {
       throw new Error("This video is private or members-only — only public videos can be scanned.");
     }
-    if (/unavailable|removed|does not exist/i.test(d)) {
+    if (kind === "unavailable") {
       throw new Error("This video is unavailable — it may have been removed.");
     }
     throw new Error(`Could not load that video: ${d}`);

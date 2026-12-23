@@ -4,6 +4,7 @@ import { unlink, writeFile, readdir } from "fs/promises";
 import { generateObject } from "ai";
 import { google } from "@/lib/ai-keys";
 import { resolveToTempFile } from "./storage";
+import { inspectYtDlpError } from "./ytdlp-error";
 import { GEMINI_MODELS, isTransient, aiFailure } from "./ai";
 import { z } from "zod";
 import { makeVideoProxy, extractFrames } from "./auto-edit";
@@ -57,7 +58,9 @@ async function downloadSocial(url: string): Promise<string> {
   } catch (err) {
     const e = err as { stderr?: string; message?: string };
     const detail = (e.stderr || e.message || String(err)).split("\n").filter(Boolean).slice(0, 2).join(" | ");
-    if (/login|sign in|private/i.test(detail)) throw new StyleAnalyzeError("That video is private or needs a login — use a public link or upload the file.");
+    const { kind, blockMessage } = inspectYtDlpError("style reference", err);
+    if (blockMessage) throw new StyleAnalyzeError(blockMessage);
+    if (kind === "private") throw new StyleAnalyzeError("That video is private or needs a login — use a public link or upload the file.");
     throw new StyleAnalyzeError(`Couldn't download that link: ${detail}`);
   }
   const dir = path.dirname(base);
