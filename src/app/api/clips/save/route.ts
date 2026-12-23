@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from "next/server";
 import axios from "axios";
 import { writeFile } from "fs/promises";
 import path from "path";
+import { inspectYtDlpError, ytDlpErrorText } from "@/lib/ytdlp-error";
 import os from "os";
 import { storeTempFile } from "@/lib/storage";
 import { getServerSession } from "@/lib/auth";
@@ -113,11 +114,9 @@ async function handleSave(
       try {
         await ytDlp(clipPageUrl, ytDlpOpts);
       } catch (err) {
-        const e = err as { stderr?: string; message?: string };
-        const fullErr = (e.stderr || e.message || String(err)).trim();
-        const detail = fullErr.split("\n").filter(Boolean)[0];
-        console.error("[clips/save] yt-dlp failed:", fullErr);
-        return NextResponse.json({ error: `Download failed: ${detail}` }, { status: 502 });
+        const detail = ytDlpErrorText(err).split("\n").filter(Boolean)[0];
+        const { blockMessage } = inspectYtDlpError("clips/save", err);
+        return NextResponse.json({ error: blockMessage ?? `Download failed: ${detail}` }, { status: 502 });
       }
 
       const { existsSync, readdirSync } = await import("fs");
