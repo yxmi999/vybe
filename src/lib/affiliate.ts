@@ -16,6 +16,7 @@
 // All amounts are integer cents (USD).
 import { randomBytes } from "crypto";
 import { client } from "./db";
+import { sendEmail } from "./email";
 import {
   assessAffiliate, isObviousSelfReferral, profileComplete, getPayoutProfile, blockedCountries,
   AFFILIATE_TERMS_VERSION, type Assessment, type IdStatus,
@@ -168,11 +169,8 @@ export async function creditCommission(paymentId: number): Promise<void> {
     return;
   }
 
-  if (AFFILIATE.durationMonths > 0 && row.referred_at) {
-    const until = new Date(row.referred_at);
-    until.setMonth(until.getMonth() + AFFILIATE.durationMonths);
-    if (Date.now() > until.getTime()) return;
-  }
+  const until = earnsUntil(row.referred_at ?? null);
+  if (until && Date.now() > until.getTime()) return;
 
   const amount = Math.floor((row.amount_cents * AFFILIATE.commissionPct) / 100);
   if (amount <= 0) return;
@@ -203,9 +201,16 @@ export async function recordPayment(opts: {
   }
 }
 
+/** Now, or the end of the hold if that's still ahead. */
+function laterOf(availableAt: string | undefined): string {
+  const now = new Date().toISOString();
+  return availableAt && availableAt > now ? availableAt : now;
+}
+
 // A payment was refunded or charged back: flag it and claw back its commission
-// with a negative adjustment (available immediately so it nets off the next
-// payout). Idempotent.
+// with a negative adjustment. A commission still on hold is cancelled in place
+// (the reversal shares its date, so both leave "pending" together); one that
+// already cleared nets off the next payout. Idempotent.
 export async function reversePayment(provider: PaymentProvider, externalId: string, reason: "refund" | "chargeback" = "refund"): Promise<void> {
   try {
     await client.execute({
@@ -213,20 +218,20 @@ export async function reversePayment(provider: PaymentProvider, externalId: stri
       args: [provider, externalId],
     });
     const res = await client.execute({
-      sql: `SELECT c.referrer_id, c.referred_user_id, c.payment_id, c.amount_cents, c.rate_pct
+      sql: `SELECT c.referrer_id, c.referred_user_id, c.payment_id, c.amount_cents, c.rate_pct, c.available_at
               FROM referral_commissions c JOIN payments p ON p.id = c.payment_id
              WHERE p.provider = ? AND p.external_id = ? AND c.kind = 'commission'`,
       args: [provider, externalId],
     });
     const c = res.rows[0] as {
-      referrer_id?: number; referred_user_id?: number | null; payment_id?: number; amount_cents?: number; rate_pct?: number;
+      referrer_id?: number; referred_user_id?: number | null; payment_id?: number; amount_cents?: number; rate_pct?: number; available_at?: string;
     } | undefined;
     if (!c?.referrer_id || !c.payment_id || !c.amount_cents) return;
     await client.execute({
       sql: `INSERT OR IGNORE INTO referral_commissions
               (referrer_id, referred_user_id, payment_id, kind, amount_cents, rate_pct, status, available_at, reason)
             VALUES (?, ?, ?, 'reversal', ?, ?, 'earned', ?, ?)`,
-      args: [c.referrer_id, c.referred_user_id ?? null, c.payment_id, -c.amount_cents, c.rate_pct ?? 0, new Date().toISOString(), reason],
+      args: [c.referrer_id, c.referred_user_id ?? null, c.payment_id, -c.amount_cents, c.rate_pct ?? 0, laterOf(c.available_at), reason],
     });
   } catch (err) {
     console.error("[affiliate] reversePayment failed:", err instanceof Error ? err.message : err);
@@ -238,13 +243,13 @@ export async function reversePayment(provider: PaymentProvider, externalId: stri
 export async function reinstatePayment(provider: PaymentProvider, externalId: string): Promise<void> {
   try {
     const res = await client.execute({
-      sql: `SELECT c.referrer_id, c.referred_user_id, c.payment_id, c.amount_cents, c.rate_pct
+      sql: `SELECT c.referrer_id, c.referred_user_id, c.payment_id, c.amount_cents, c.rate_pct, c.available_at
               FROM referral_commissions c JOIN payments p ON p.id = c.payment_id
              WHERE p.provider = ? AND p.external_id = ? AND c.kind = 'reversal' AND c.reason = 'chargeback'`,
       args: [provider, externalId],
     });
     const c = res.rows[0] as {
-      referrer_id?: number; referred_user_id?: number | null; payment_id?: number; amount_cents?: number; rate_pct?: number;
+      referrer_id?: number; referred_user_id?: number | null; payment_id?: number; amount_cents?: number; rate_pct?: number; available_at?: string;
     } | undefined;
     if (!c?.referrer_id || !c.payment_id || !c.amount_cents) return;
     await client.execute({ sql: "UPDATE payments SET refunded = 0 WHERE id = ?", args: [c.payment_id] });
@@ -252,7 +257,7 @@ export async function reinstatePayment(provider: PaymentProvider, externalId: st
       sql: `INSERT OR IGNORE INTO referral_commissions
               (referrer_id, referred_user_id, payment_id, kind, amount_cents, rate_pct, status, available_at, reason)
             VALUES (?, ?, ?, 'reinstate', ?, ?, 'earned', ?, 'chargeback_won')`,
-      args: [c.referrer_id, c.referred_user_id ?? null, c.payment_id, -c.amount_cents, c.rate_pct ?? 0, new Date().toISOString()],
+      args: [c.referrer_id, c.referred_user_id ?? null, c.payment_id, -c.amount_cents, c.rate_pct ?? 0, laterOf(c.available_at)],
     });
   } catch (err) {
     console.error("[affiliate] reinstatePayment failed:", err instanceof Error ? err.message : err);
@@ -264,7 +269,24 @@ export async function reinstatePayment(provider: PaymentProvider, externalId: st
 function maskEmail(email: string): string {
   const [local, domain] = email.split("@");
   if (!domain) return "•••";
-  return `${local.slice(0, 1)}${"•".repeat(Math.max(2, Math.min(6, local.length - 1)))}@${domain}`;
+  // A personal domain identifies someone as well as a name does.
+  const shown = PUBLIC_MAIL.test(domain) ? domain : `•••.${domain.split(".").pop()}`;
+  return `${local.slice(0, 1)}${"•".repeat(Math.max(2, Math.min(6, local.length - 1)))}@${shown}`;
+}
+const PUBLIC_MAIL = /^(gmail|googlemail|outlook|hotmail|live|msn|yahoo|ymail|icloud|me|aol|proton|protonmail|gmx|web|mail|orange|free|laposte)\.[a-z.]{2,6}$/i;
+
+/** SQLite's datetime('now') is UTC without saying so; browsers would read it as local time. */
+function iso(v: unknown): string {
+  const s = String(v ?? "");
+  return /^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d$/.test(s) ? `${s.replace(" ", "T")}Z` : s;
+}
+
+/** When a referral stops earning, or null for never. */
+function earnsUntil(referredAt: string | null): Date | null {
+  if (AFFILIATE.durationMonths <= 0 || !referredAt) return null;
+  const until = new Date(iso(referredAt));
+  until.setMonth(until.getMonth() + AFFILIATE.durationMonths);
+  return until;
 }
 
 function n(v: unknown): number {
@@ -275,7 +297,7 @@ export type AffiliateSummary = {
   code: string;
   config: { commissionPct: number; durationMonths: number; holdDays: number; minPayoutCents: number };
   stats: { signups: number; paying: number };
-  balance: { pendingCents: number; availableCents: number; requestedCents: number; paidCents: number; lifetimeCents: number };
+  balance: { pendingCents: number; availableCents: number; requestedCents: number; paidCents: number; lifetimeCents: number; nextClearsAt: string | null };
   payout: { method: PayoutMethod | null; details: string | null };
   /** Payout identity + what's still needed before money can go out. Never exposes fraud signals. */
   identity: {
@@ -287,7 +309,7 @@ export type AffiliateSummary = {
     idReasons: string[];      // only the non-sensitive reasons (crypto / amount); "account review" for anything else
     blockedCountries: string[];
   };
-  referrals: { who: string; plan: string; joinedAt: string; earnedCents: number }[];
+  referrals: { who: string; plan: string; joinedAt: string; earnedCents: number; ended: boolean }[];
   commissions: { id: number; who: string; kind: string; amountCents: number; createdAt: string; availableAt: string; state: "pending" | "available" | "requested" | "paid" }[];
   payouts: { id: number; amountCents: number; status: string; method: string | null; createdAt: string; settledAt: string | null; note: string | null }[];
 };
@@ -309,10 +331,13 @@ export async function getAffiliateSummary(userId: number): Promise<AffiliateSumm
               SUM(CASE WHEN c.payout_id IS NULL AND c.available_at <= ? THEN c.amount_cents ELSE 0 END) AS available,
               SUM(CASE WHEN po.status = 'requested' THEN c.amount_cents ELSE 0 END) AS requested,
               SUM(CASE WHEN po.status = 'paid' THEN c.amount_cents ELSE 0 END) AS paid,
-              SUM(c.amount_cents) AS lifetime
+              SUM(c.amount_cents) AS lifetime,
+              MIN(CASE WHEN c.payout_id IS NULL AND c.available_at > ? AND c.kind = 'commission' AND NOT EXISTS (
+                    SELECT 1 FROM referral_commissions r WHERE r.payment_id = c.payment_id AND r.kind = 'reversal'
+                  ) THEN c.available_at END) AS next_clears
               FROM referral_commissions c LEFT JOIN affiliate_payouts po ON po.id = c.payout_id
              WHERE c.referrer_id = ?`,
-      args: [now, now, userId],
+      args: [now, now, now, userId],
     }),
     client.execute({ sql: "SELECT payout_method, payout_details FROM users WHERE id = ?", args: [userId] }),
     client.execute({
@@ -329,7 +354,7 @@ export async function getAffiliateSummary(userId: number): Promise<AffiliateSumm
               LEFT JOIN affiliate_payouts po ON po.id = c.payout_id
               LEFT JOIN users u ON u.id = c.referred_user_id
              WHERE c.referrer_id = ?
-             ORDER BY c.created_at DESC LIMIT 50`,
+             ORDER BY c.id DESC LIMIT 50`,
       args: [userId],
     }),
     client.execute({
@@ -359,6 +384,7 @@ export async function getAffiliateSummary(userId: number): Promise<AffiliateSumm
       requestedCents: n(b?.requested),
       paidCents: n(b?.paid),
       lifetimeCents: n(b?.lifetime),
+      nextClearsAt: (b?.next_clears as string | null | undefined) ?? null,
     },
     payout: {
       method: isPayoutMethod(m?.payout_method) ? m!.payout_method as PayoutMethod : null,
@@ -379,8 +405,9 @@ export async function getAffiliateSummary(userId: number): Promise<AffiliateSumm
     referrals: (refs.rows as unknown as { email: string; plan: string | null; referred_at: string | null; earned: number }[]).map((r) => ({
       who: maskEmail(String(r.email)),
       plan: r.plan ?? "free",
-      joinedAt: r.referred_at ?? "",
+      joinedAt: iso(r.referred_at),
       earnedCents: n(r.earned),
+      ended: (earnsUntil(r.referred_at)?.getTime() ?? Infinity) < Date.now(),
     })),
     commissions: (comm.rows as unknown as {
       id: number; kind: string; amount_cents: number; created_at: string; available_at: string;
@@ -390,8 +417,8 @@ export async function getAffiliateSummary(userId: number): Promise<AffiliateSumm
       who: c.email ? maskEmail(String(c.email)) : "Deleted user",
       kind: String(c.kind),
       amountCents: n(c.amount_cents),
-      createdAt: String(c.created_at ?? ""),
-      availableAt: String(c.available_at ?? ""),
+      createdAt: iso(c.created_at),
+      availableAt: iso(c.available_at),
       state: c.payout_status === "paid" ? "paid"
         : c.payout_status === "requested" ? "requested"
         : String(c.available_at) > now ? "pending" : "available",
@@ -400,7 +427,9 @@ export async function getAffiliateSummary(userId: number): Promise<AffiliateSumm
       id: number; amount_cents: number; status: string; method: string | null; created_at: string; settled_at: string | null; note: string | null;
     }[]).map((p) => ({
       id: n(p.id), amountCents: n(p.amount_cents), status: String(p.status), method: p.method ?? null,
-      createdAt: String(p.created_at ?? ""), settledAt: p.settled_at ?? null, note: p.note ?? null,
+      createdAt: iso(p.created_at), settledAt: p.settled_at ?? null,
+      // The note on a paid payout is the admin's private review note.
+      note: p.status === "rejected" ? p.note ?? null : null,
     })),
   };
 }
@@ -486,11 +515,24 @@ export function isAdminEmail(email: string | null | undefined): boolean {
   return list.includes(email.toLowerCase());
 }
 
+/** Tell the admins a payout is waiting; otherwise nobody knows until they look. */
+export async function notifyPayoutRequest(amountCents: number, origin: string): Promise<void> {
+  const to = (process.env.ADMIN_EMAILS ?? "").split(",").map((e) => e.trim()).filter(Boolean);
+  const amount = `$${(amountCents / 100).toFixed(2)}`;
+  const url = `${origin}/admin/payouts`;
+  await Promise.all(to.map((email) => sendEmail({
+    to: email,
+    subject: `Affiliate payout requested: ${amount}`,
+    text: `An affiliate requested a payout of ${amount}.\n\nReview it: ${url}`,
+    html: `<p>An affiliate requested a payout of <b>${amount}</b>.</p><p><a href="${url}">Review it</a></p>`,
+  })));
+}
+
 export async function listPayoutRequests(status: "requested" | "paid" | "rejected" = "requested") {
   const res = await client.execute({
     sql: `SELECT po.id, po.user_id, po.amount_cents, po.method, po.details, po.status, po.note, po.created_at, po.settled_at,
                  po.request_country, u.email, u.name
-            FROM affiliate_payouts po JOIN users u ON u.id = po.user_id
+            FROM affiliate_payouts po LEFT JOIN users u ON u.id = po.user_id
            WHERE po.status = ? ORDER BY po.created_at ASC LIMIT 200`,
     args: [status],
   });
@@ -506,8 +548,8 @@ export async function listPayoutRequests(status: "requested" | "paid" | "rejecte
       id: n(row.id), userId: n(row.user_id), amountCents,
       method: (row.method as string | null) ?? null, details: (row.details as string | null) ?? null,
       status: String(row.status), note: (row.note as string | null) ?? null,
-      createdAt: String(row.created_at ?? ""), settledAt: (row.settled_at as string | null) ?? null,
-      email: String(row.email ?? ""), name: (row.name as string | null) ?? null,
+      createdAt: iso(row.created_at), settledAt: (row.settled_at as string | null) ?? null,
+      email: String(row.email ?? "Deleted account"), name: (row.name as string | null) ?? null,
       requestCountry,
       risk: risk && {
         flags: risk.flags, blocked: risk.blocked, idCheckRequired: risk.idCheckRequired, idReasons: risk.idReasons,

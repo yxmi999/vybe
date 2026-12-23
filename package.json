@@ -16,6 +16,7 @@
     "test:auto-respond": "tsx scripts/test-auto-respond.ts",
     "test:auto-pilot": "tsx scripts/test-auto-pilot.ts",
     "test:render": "tsx scripts/test-render.ts",
+    "test:todos": "tsx scripts/test-todos.ts",
     "test:affiliate": "tsx scripts/test-affiliate.ts",
     "test:crypto": "tsx scripts/test-crypto.ts",
     "paddle:setup": "tsx --env-file=.env.local scripts/paddle-setup.ts",

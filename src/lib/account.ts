@@ -1,8 +1,9 @@
 // Account self-service: data export ("download my data") and permanent account
 // deletion. Server-only.
 //
-// The DB is SQLite/libsql without `PRAGMA foreign_keys`, so the schema's
-// ON DELETE CASCADE rules don't fire — every table is cleared explicitly here.
+// Whether ON DELETE CASCADE fires depends on the database (a local file enforces
+// foreign keys, a hosted one may not), so every table is cleared explicitly
+// here, with foreign keys off: that way payout records that must be kept stay.
 // Keep both lists in sync with schema.ts when adding a user-owned table.
 import { client } from "./db";
 import { deleteStored } from "./storage";
@@ -13,6 +14,8 @@ type Row = Record<string, unknown>;
 
 const ACCOUNT_IDS = "SELECT id FROM accounts WHERE user_id = ?";
 const POST_IDS = `SELECT id FROM posts WHERE account_id IN (${ACCOUNT_IDS})`;
+
+const KEPT_PAYOUTS = "SELECT id FROM affiliate_payouts WHERE user_id = ? AND status IN ('requested', 'paid')";
 
 // Columns that must never leave the server, even to the account owner.
 const SECRET_COLUMNS = new Set(["password_hash", "access_token", "refresh_token", "token_hash"]);
@@ -26,7 +29,7 @@ function scrub(rows: Row[]): Row[] {
 }
 
 // JSON-in-text columns read better in the export as real JSON.
-const JSON_COLUMNS = new Set(["media_urls", "metadata", "days", "post_times", "template", "style", "input", "result"]);
+const JSON_COLUMNS = new Set(["media_urls", "metadata", "days", "post_times", "template", "style", "input", "result", "data"]);
 function parseJsonish(key: string, v: unknown): unknown {
   if (!JSON_COLUMNS.has(key) || typeof v !== "string") return v;
   try { return JSON.parse(v); } catch { return v; }
@@ -43,7 +46,7 @@ export async function exportUserData(userId: number) {
   const [user] = await rows("SELECT * FROM users WHERE id = ?", userId);
   if (!user) return null;
 
-  const [accounts, posts, analytics, autoResponses, accountStats, campaigns, todos, clips, autoPilots, clipStyles, jobs, sessions, replyLog] =
+  const [accounts, posts, analytics, autoResponses, accountStats, campaigns, todos, clips, autoPilots, clipStyles, jobs, sessions, replyLog, payments, payouts, commissions, payoutProfile, fonts, textPresets] =
     await Promise.all([
       rows("SELECT * FROM accounts WHERE user_id = ?", userId),
       rows(`SELECT * FROM posts WHERE account_id IN (${ACCOUNT_IDS}) ORDER BY scheduled_at`, userId),
@@ -58,6 +61,13 @@ export async function exportUserData(userId: number) {
       rows("SELECT id, type, status, error, created_at, updated_at FROM jobs WHERE user_id = ?", userId),
       rows("SELECT device_id, created_at, expires_at, revoked_at FROM refresh_tokens WHERE user_id = ?", userId),
       rows(`SELECT * FROM auto_response_log WHERE account_id IN (${ACCOUNT_IDS}) ORDER BY id`, userId),
+      rows("SELECT provider, external_id, amount_cents, currency, refunded, created_at FROM payments WHERE user_id = ?", userId),
+      // Without the internal review notes and fraud signals.
+      rows("SELECT amount_cents, method, details, status, created_at, settled_at FROM affiliate_payouts WHERE user_id = ?", userId),
+      rows("SELECT kind, amount_cents, rate_pct, available_at, created_at FROM referral_commissions WHERE referrer_id = ?", userId),
+      rows("SELECT legal_name, country, address, us_person, terms_version, terms_accepted_at, id_status FROM affiliate_profiles WHERE user_id = ?", userId),
+      rows("SELECT * FROM user_fonts WHERE user_id = ?", userId),
+      rows("SELECT * FROM text_presets WHERE user_id = ?", userId),
     ]);
 
   return {
@@ -80,6 +90,10 @@ export async function exportUserData(userId: number) {
     editingStyles: scrub(clipStyles),
     jobs: scrub(jobs),
     devices: scrub(sessions),
+    fonts: scrub(fonts),
+    textPresets: scrub(textPresets),
+    payments,
+    affiliate: { profile: payoutProfile[0] ?? null, commissions, payouts },
   };
 }
 
@@ -119,6 +133,9 @@ export async function deleteUserAccount(userId: number): Promise<{ filesDeleted:
   for (const r of await rows("SELECT url FROM clips WHERE user_id = ?", userId)) {
     if (typeof r.url === "string") urls.add(r.url);
   }
+  for (const r of await rows("SELECT url FROM user_fonts WHERE user_id = ?", userId)) {
+    if (typeof r.url === "string") urls.add(r.url);
+  }
   for (const r of await rows(`SELECT media_urls FROM posts WHERE account_id IN (${ACCOUNT_IDS})`, userId)) {
     const parsed = parseJsonish("media_urls", r.media_urls);
     if (Array.isArray(parsed)) for (const u of parsed) if (typeof u === "string") urls.add(u);
@@ -126,7 +143,7 @@ export async function deleteUserAccount(userId: number): Promise<{ filesDeleted:
 
   // One atomic write: either the whole account goes, or nothing does.
   const args = [userId];
-  await client.batch([
+  await client.migrate([
     { sql: `DELETE FROM analytics WHERE post_id IN (${POST_IDS})`, args },
     { sql: `DELETE FROM posts WHERE account_id IN (${ACCOUNT_IDS})`, args },
     { sql: `DELETE FROM auto_response_log WHERE account_id IN (${ACCOUNT_IDS})`, args },
@@ -138,10 +155,22 @@ export async function deleteUserAccount(userId: number): Promise<{ filesDeleted:
     { sql: "DELETE FROM todos WHERE user_id = ?", args },
     { sql: "DELETE FROM clips WHERE user_id = ?", args },
     { sql: "DELETE FROM clip_styles WHERE user_id = ?", args },
+    { sql: "DELETE FROM user_fonts WHERE user_id = ?", args },
+    { sql: "DELETE FROM text_presets WHERE user_id = ?", args },
     { sql: "DELETE FROM refresh_tokens WHERE user_id = ?", args },
     { sql: "DELETE FROM jobs WHERE user_id = ?", args },
+    { sql: "DELETE FROM watermarked_exports WHERE user_id = ?", args },
+    { sql: "DELETE FROM user_signals WHERE user_id = ?", args },
+    // Affiliate money: payouts that were sent (tax records) or are on their way
+    // stay, with who they went to. Everything else goes.
+    { sql: `DELETE FROM referral_commissions WHERE referrer_id = ? AND (payout_id IS NULL OR payout_id NOT IN (${KEPT_PAYOUTS}))`, args: [userId, userId] },
+    { sql: `DELETE FROM affiliate_profiles WHERE user_id = ? AND NOT EXISTS (${KEPT_PAYOUTS})`, args: [userId, userId] },
+    { sql: "DELETE FROM affiliate_payouts WHERE user_id = ? AND status = 'rejected'", args },
+    { sql: "UPDATE referral_commissions SET referred_user_id = NULL WHERE referred_user_id = ?", args },
+    { sql: "UPDATE users SET referred_by = NULL WHERE referred_by = ?", args },
+    { sql: "UPDATE payments SET user_id = NULL WHERE user_id = ?", args },
     { sql: "DELETE FROM users WHERE id = ?", args },
-  ], "write");
+  ]);
 
   // Files last, best-effort (deleteStored never throws). A few at a time so a
   // big library doesn't fire hundreds of parallel requests.
