@@ -1,438 +1,330 @@
 "use client";
-import { useEffect, useState } from "react";
+// Home: what needs fixing, what's going out this week, unfinished work to pick
+// up again, and every post.
+import { useCallback, useEffect, useState } from "react";
 import Link from "next/link";
-import { platformIcon, safeFetch } from "@/lib/utils";
-import { postTitle } from "@/lib/post-title";
+import { addDays, format, formatDistanceToNow, isSameDay, startOfDay } from "date-fns";
+import {
+  AlertCircle, ArrowRight, Check, Clapperboard, Clock, Film, Loader2, PenSquare, Plus, Search, Wand2, X,
+} from "lucide-react";
+import { BrandIcon } from "@/components/BrandIcon";
 import PageHeader from "@/components/PageHeader";
 import Pagination, { usePagination } from "@/components/Pagination";
-import {
-  Calendar, PenSquare, RefreshCw, Pencil, Trash2,
-  X, Save, RotateCcw, Users, Clock, CheckCircle2, AlertCircle,
-  Film, Loader2, TrendingUp, ArrowUpRight,
-} from "lucide-react";
-import { format, formatDistanceToNow } from "date-fns";
+import PostEditModal, { type EditablePost } from "@/components/PostEditModal";
+import { loadComposeDraft } from "@/lib/compose-draft";
+import { listDrafts } from "@/lib/edit-drafts";
+import { composeHref, nameOf, tone } from "@/lib/post-status";
+import { listScans } from "@/lib/saved-scans";
+import { cn, parseJsonResponse } from "@/lib/utils";
 
-type Post = {
-  post: {
-    id: number; content: string; status: string; scheduledAt: string;
-    platform: string; mediaUrls: string | null; metadata: string | null; errorMessage: string | null;
-  };
-  account: { username: string; avatarUrl: string | null } | null;
-};
-type Account = { id: number; platform: string; username: string };
-type EditState = { id: number; content: string; scheduledAt: string; videoTitle: string };
-type User = { name: string | null; email: string; plan: string | null };
-type Filter = "all" | "scheduled" | "published" | "failed" | "draft";
+type Row = { post: EditablePost; account: { username: string } | null };
+type Filter = "all" | "scheduled" | "draft" | "published" | "failed";
+type Resume = { key: string; href: string; kind: string; title: string; at: number | null; icon: typeof Film; thumb?: string };
 
-function statusBadge(status: string) {
-  const m: Record<string, string> = {
-    scheduled: "bg-sky-500/10 text-sky-300 border border-sky-500/25",
-    published:  "bg-emerald-500/10 text-emerald-300 border border-emerald-500/25",
-    failed:     "bg-red-500/10 text-red-300 border border-red-500/25",
-    draft:      "bg-white/[0.06] text-white/40 border border-white/[0.1]",
-  };
-  return m[status] ?? "bg-white/[0.06] text-white/40";
-}
+const OVERDUE_MS = 20 * 60_000; // the scheduler runs every few minutes; later than this means it's stuck
+const timeOf = (p: EditablePost) => new Date(p.scheduledAt).getTime();
 
-function DInput(props: React.InputHTMLAttributes<HTMLInputElement>) {
-  const { className = "", ...rest } = props;
-  return (
-    <input
-      {...rest}
-      className={`w-full bg-white/[0.05] border border-white/[0.07] rounded-lg px-3 py-2 text-sm text-white/80 outline-none focus:border-violet-500/50 focus:bg-white/[0.07] transition-colors placeholder:text-white/20 ${className}`}
-    />
-  );
-}
-
-function DTextarea(props: React.TextareaHTMLAttributes<HTMLTextAreaElement>) {
-  const { className = "", ...rest } = props;
-  return (
-    <textarea
-      {...rest}
-      className={`w-full bg-white/[0.05] border border-white/[0.07] rounded-lg px-3 py-2 text-sm text-white/80 outline-none focus:border-violet-500/50 resize-none placeholder:text-white/20 ${className}`}
-    />
-  );
+/** Unfinished work this browser is holding, newest first. */
+function unfinished(userId: number): Resume[] {
+  const out: Resume[] = [];
+  const post = loadComposeDraft<{ videoTitle?: string; content?: string; mediaUrls?: string[] }>(userId);
+  if (post && (post.videoTitle || post.content || post.mediaUrls?.length)) {
+    out.push({ key: "compose", href: "/compose", kind: "Unfinished post", title: post.videoTitle || post.content || "Untitled post", at: null, icon: PenSquare });
+  }
+  const rest: Resume[] = [
+    ...listDrafts(userId).map((d) => ({ key: `e${d.id}`, href: `/clips?draft=${encodeURIComponent(d.id)}`, kind: "Edit", title: d.title || "Untitled clip", at: d.savedAt, icon: Clapperboard, thumb: d.thumbnailUrl })),
+    ...listScans<{ vod: { title: string; thumbnail: string }; moments: unknown[] }>(userId).map((s) => ({
+      key: `s${s.id}`, href: `/auto-clipper?scan=${encodeURIComponent(s.id)}`, kind: `Scan · ${s.data.moments.length} moment${s.data.moments.length === 1 ? "" : "s"}`, title: s.data.vod.title, at: s.savedAt, icon: Wand2, thumb: s.data.vod.thumbnail,
+    })),
+  ];
+  return [...out, ...rest.sort((a, b) => (b.at ?? 0) - (a.at ?? 0))].slice(0, 4);
 }
 
 export default function Dashboard() {
-  const [posts, setPosts] = useState<Post[]>([]);
-  const [accounts, setAccounts] = useState<Account[]>([]);
-  const [user, setUser] = useState<User | null>(null);
-  const [running, setRunning] = useState(false);
-  const [editing, setEditing] = useState<EditState | null>(null);
-  const [saving, setSaving] = useState(false);
-  const [deleting, setDeleting] = useState<number | null>(null);
+  const [rows, setRows] = useState<Row[]>([]);
+  const [state, setState] = useState<"loading" | "ready" | "error">("loading");
+  const [accountCount, setAccountCount] = useState<number | null>(null);
+  const [user, setUser] = useState<{ id: number; name: string | null; email: string } | null>(null);
+  const [resume, setResume] = useState<Resume[]>([]);
   const [filter, setFilter] = useState<Filter>("all");
+  const [query, setQuery] = useState("");
+  const [openId, setOpenId] = useState<number | null>(null);
+  const [publishing, setPublishing] = useState(false);
+  const [publishError, setPublishError] = useState("");
+  const [now, setNow] = useState(() => new Date());
 
-  useEffect(() => {
-    load();
-    safeFetch("/api/accounts", undefined, []).then(setAccounts);
-    fetch("/api/auth/me").then((r) => r.json()).then((d) => d?.email && setUser(d)).catch(() => {});
+  const load = useCallback(async () => {
+    try {
+      const res = await fetch("/api/posts");
+      const data = await parseJsonResponse(res);
+      if (!res.ok || !Array.isArray(data)) throw new Error();
+      setRows(data); setNow(new Date()); setState("ready");
+    } catch {
+      setState((s) => (s === "ready" ? s : "error")); // keep showing what we already have
+    }
   }, []);
 
-  async function load() {
-    const data = await safeFetch("/api/posts", undefined, []);
-    setPosts(data);
+  useEffect(() => {
+    const t = setTimeout(load, 0);
+    fetch("/api/accounts").then((r) => (r.ok ? r.json() : null)).then((d) => { if (Array.isArray(d)) setAccountCount(d.length); }).catch(() => {});
+    fetch("/api/auth/me").then((r) => (r.ok ? r.json() : null)).then((d) => {
+      if (typeof d?.id !== "number") return;
+      setUser(d);
+      setResume(unfinished(d.id));
+    }).catch(() => {});
+    window.addEventListener("focus", load);
+    return () => { clearTimeout(t); window.removeEventListener("focus", load); };
+  }, [load]);
+
+  async function publishOverdue() {
+    setPublishing(true); setPublishError("");
+    try {
+      const res = await fetch("/api/scheduler", { method: "POST" });
+      const data = await parseJsonResponse(res);
+      if (!res.ok || data.ok === false) throw new Error();
+    } catch {
+      setPublishError("Publishing didn't finish. Check the list below before trying again.");
+    } finally {
+      await load();
+      setPublishing(false);
+    }
   }
 
-  async function runNow() {
-    setRunning(true);
-    await fetch("/api/scheduler", { method: "POST" });
-    await load();
-    setRunning(false);
+  const by = (s: string) => rows.filter((r) => r.post.status === s);
+  const scheduled = by("scheduled").sort((a, b) => timeOf(a.post) - timeOf(b.post));
+  const drafts = by("draft"), published = by("published"), failed = by("failed");
+  const overdue = scheduled.filter((r) => timeOf(r.post) < now.getTime() - OVERDUE_MS);
+  const next = scheduled.find((r) => timeOf(r.post) >= now.getTime());
+  const today = startOfDay(now);
+  const soonDrafts = drafts.filter((r) => timeOf(r.post) >= now.getTime() && timeOf(r.post) < now.getTime() + 2 * 86_400_000);
+  const week = Array.from({ length: 7 }, (_, i) => addDays(today, i)).map((day) => ({
+    day,
+    list: rows.filter((r) => r.post.status !== "failed" && isSameDay(new Date(r.post.scheduledAt), day)).sort((a, b) => timeOf(a.post) - timeOf(b.post)),
+  }));
+  const open = rows.find((r) => r.post.id === openId);
+
+  const q = query.trim().toLowerCase();
+  const base = filter === "all" ? rows : filter === "scheduled" ? scheduled : by(filter);
+  const visible = q ? base.filter((r) => `${nameOf(r.post)} ${r.post.content} ${r.account?.username ?? ""} ${r.post.platform}`.toLowerCase().includes(q)) : base;
+  const { pageItems, ...pager } = usePagination(visible, 12);
+  const tabs: [Filter, string, number][] = [
+    ["all", "All", rows.length], ["scheduled", "Scheduled", scheduled.length], ["draft", "Drafts", drafts.length],
+    ["published", "Posted", published.length], ["failed", "Failed", failed.length],
+  ];
+  function show(f: Filter) {
+    setFilter(f); setQuery(""); pager.setPage(1);
+    document.getElementById("posts")?.scrollIntoView({ behavior: "smooth", block: "start" });
   }
 
-  function openEdit(p: Post["post"]) {
-    const meta = p.metadata ? JSON.parse(p.metadata) : {};
-    setEditing({
-      id: p.id,
-      content: p.content,
-      scheduledAt: format(new Date(p.scheduledAt), "yyyy-MM-dd'T'HH:mm"),
-      videoTitle: meta.videoTitle ?? "",
-    });
-  }
-
-  async function saveEdit() {
-    if (!editing) return;
-    setSaving(true);
-    const post = posts.find((p) => p.post.id === editing.id);
-    const meta = post?.post.metadata ? JSON.parse(post.post.metadata) : {};
-    if (editing.videoTitle.trim()) meta.videoTitle = editing.videoTitle.trim();
-    else delete meta.videoTitle;
-    const wasFailed = editingPost?.post.status === "failed";
-    await fetch("/api/posts", {
-      method: "PATCH",
-      body: JSON.stringify({
-        id: editing.id,
-        content: editing.content,
-        scheduledAt: new Date(editing.scheduledAt).toISOString(),
-        metadata: Object.keys(meta).length ? JSON.stringify(meta) : undefined,
-        ...(wasFailed && { status: "scheduled", errorMessage: null }),
-      }),
-      headers: { "Content-Type": "application/json" },
-    });
-    await load();
-    setEditing(null);
-    setSaving(false);
-  }
-
-  async function retryPost(id: number) {
-    await fetch("/api/posts", {
-      method: "PATCH",
-      body: JSON.stringify({ id, status: "scheduled", errorMessage: null }),
-      headers: { "Content-Type": "application/json" },
-    });
-    await load();
-  }
-
-  async function deletePost(id: number) {
-    if (!confirm("Delete this post?")) return;
-    setDeleting(id);
-    await fetch("/api/posts", {
-      method: "DELETE",
-      body: JSON.stringify({ id }),
-      headers: { "Content-Type": "application/json" },
-    });
-    setPosts((prev) => prev.filter((p) => p.post.id !== id));
-    setDeleting(null);
-  }
-
-  const scheduled  = posts.filter((p) => p.post.status === "scheduled");
-  const published  = posts.filter((p) => p.post.status === "published");
-  const failed     = posts.filter((p) => p.post.status === "failed");
-  const drafts     = posts.filter((p) => p.post.status === "draft");
-  const editingPost = editing ? posts.find((p) => p.post.id === editing.id) : null;
-  const isYoutube  = editingPost?.post.platform === "youtube";
-
-  const visiblePosts = filter === "all" ? posts : posts.filter((p) => p.post.status === filter);
-  const { pageItems: pagedPosts, ...pager } = usePagination(visiblePosts, 12);
-  const nextPost = [...scheduled].sort(
-    (a, b) => new Date(a.post.scheduledAt).getTime() - new Date(b.post.scheduledAt).getTime()
-  )[0];
-
-  const hour = new Date().getHours();
+  const hour = now.getHours();
   const greeting = hour < 12 ? "Good morning" : hour < 18 ? "Good afternoon" : "Good evening";
   const firstName = (user?.name?.split(" ")[0] || user?.email?.split("@")[0] || "").trim();
 
-  const stats = [
-    { label: "Accounts",  value: accounts.length,  icon: Users,        color: "text-violet-300", glow: "bg-violet-500/20" },
-    { label: "Scheduled", value: scheduled.length, icon: Clock,        color: "text-sky-300",    glow: "bg-sky-500/20" },
-    { label: "Published", value: published.length, icon: CheckCircle2, color: "text-emerald-300",glow: "bg-emerald-500/20" },
-    { label: "Failed",    value: failed.length,    icon: AlertCircle,  color: "text-rose-300",   glow: "bg-rose-500/20" },
+  // First run: three steps, until the first post is planned.
+  const steps = [
+    { done: (accountCount ?? 0) > 0, href: "/accounts", title: "Connect an account", desc: "YouTube, TikTok, Instagram or X" },
+    { done: resume.length > 0 || rows.length > 0, href: "/auto-clipper", title: "Make your first clip", desc: "Scan a stream for its best moments" },
+    { done: false, href: "/compose", title: "Schedule it", desc: "Pick a time and Vybe posts it for you" },
   ];
+  const isNew = state === "ready" && rows.length === 0 && accountCount !== null;
+  const nextStep = steps.findIndex((s) => !s.done);
 
-  const filters: { id: Filter; label: string; count: number }[] = [
-    { id: "all",       label: "All",       count: posts.length },
-    { id: "scheduled", label: "Scheduled", count: scheduled.length },
-    { id: "published", label: "Published", count: published.length },
-    { id: "failed",    label: "Failed",    count: failed.length },
-    { id: "draft",     label: "Drafts",    count: drafts.length },
-  ];
-
+  const card = "bg-d12 border border-white/[0.06] rounded-2xl";
+  const h2 = "text-[15px] font-semibold text-white/85";
   return (
     <div className="min-h-full bg-d0a text-white">
       <div className="max-w-6xl mx-auto px-4 sm:px-8 py-6 sm:py-8">
-
-        {/* Header */}
-        <div className="anim-rise">
-          <PageHeader
-            eyebrow="Dashboard"
-            title={<>{greeting}{firstName ? `, ${firstName}` : ""}<span className="text-violet-500">.</span></>}
-            description={nextPost ? (
-              <>Next post {formatDistanceToNow(new Date(nextPost.post.scheduledAt), { addSuffix: true })} · <span className="text-white/55">{format(new Date(nextPost.post.scheduledAt), "MMM d, HH:mm")}</span></>
-            ) : (
-              "Nothing scheduled — let's create something."
-            )}
-            actions={<>
-              <button
-                onClick={runNow}
-                disabled={running}
-                className="flex items-center gap-2 px-4 py-2 bg-white/[0.05] hover:bg-white/[0.09] border border-white/[0.09] text-white/70 rounded-lg text-sm font-medium transition-colors disabled:opacity-40"
-              >
-                <RefreshCw size={14} className={running ? "animate-spin" : ""} />
-                {running ? "Publishing…" : "Run Scheduler"}
-              </button>
-              <Link
-                href="/compose"
-                className="flex items-center gap-2 px-4 py-2 bg-violet-600 hover:bg-violet-500 text-white rounded-lg text-sm font-semibold transition-colors shadow-[0_0_24px_rgba(51,92,186,0.35)]"
-              >
-                <PenSquare size={14} /> New Post
-              </Link>
-            </>}
-          />
-        </div>
-
-        {/* Stats */}
-        <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 mb-4">
-          {stats.map(({ label, value, icon: Icon, color, glow }, i) => (
-            <div
-              key={label}
-              className={`anim-rise d-${i + 1} relative overflow-hidden bg-gradient-to-br from-d16 to-d0e border border-white/[0.06] rounded-2xl p-5 hover:border-white/[0.12] transition-colors`}
-            >
-              <div className={`absolute -right-5 -top-5 w-20 h-20 rounded-full blur-2xl ${glow} pointer-events-none`} />
-              <div className="relative">
-                <div className="flex items-center justify-between mb-3">
-                  <span className="text-[11px] uppercase tracking-wider text-white/35 font-semibold">{label}</span>
-                  <Icon size={15} className={color} />
-                </div>
-                <div className="text-3xl font-bold text-white/95 leading-none tabular-nums">{value}</div>
-              </div>
-            </div>
-          ))}
-        </div>
-
-        {/* Quick actions */}
-        <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 mb-6">
-          {[
-            { href: "/compose",  label: "Compose Post",   desc: "Create and schedule content", icon: PenSquare, color: "text-violet-300", glow: "bg-violet-500/15", ring: "hover:border-violet-500/30" },
-            { href: "/calendar", label: "View Calendar",  desc: "See your content schedule",   icon: Calendar,  color: "text-sky-300",    glow: "bg-sky-500/15",    ring: "hover:border-sky-500/30" },
-            { href: "/analytics",label: "Analytics",      desc: "Track post performance",      icon: TrendingUp,color: "text-emerald-300",glow: "bg-emerald-500/15",ring: "hover:border-emerald-500/30" },
-          ].map(({ href, label, desc, icon: Icon, color, glow, ring }, i) => (
-            <Link
-              key={href}
-              href={href}
-              className={`anim-rise d-${i + 3} group relative bg-d12 border border-white/[0.06] rounded-2xl p-5 hover:bg-d16 transition-all ${ring}`}
-            >
-              <ArrowUpRight size={15} className="absolute top-4 right-4 text-white/15 group-hover:text-violet-400 group-hover:translate-x-0.5 group-hover:-translate-y-0.5 transition-all" />
-              <div className={`inline-flex p-2.5 rounded-xl mb-3 ${glow} group-hover:scale-110 transition-transform`}>
-                <Icon size={17} className={color} />
-              </div>
-              <div className="font-display text-sm font-bold text-white/85 mb-0.5">{label}</div>
-              <div className="text-xs text-white/30">{desc}</div>
+        <PageHeader
+          eyebrow="Dashboard"
+          title={<>{greeting}{firstName ? `, ${firstName}` : ""}<span className="text-violet-500">.</span></>}
+          description={state !== "ready" ? "Your week at a glance."
+            : next ? <>Next post {formatDistanceToNow(new Date(next.post.scheduledAt), { addSuffix: true })}, <span className="text-white/70">{format(new Date(next.post.scheduledAt), "EEE d MMM 'at' HH:mm")}</span></>
+              : "Nothing is scheduled yet."}
+          actions={
+            <Link href="/compose" className="flex items-center gap-2 px-4 py-2 bg-violet-600 hover:bg-violet-500 text-white rounded-lg text-sm font-semibold transition-colors">
+              <PenSquare size={14} /> New post
             </Link>
-          ))}
-        </div>
+          }
+        />
 
-        {/* Posts */}
-        <div className="anim-rise d-5 bg-d12 border border-white/[0.06] rounded-2xl overflow-hidden">
-          <div className="px-4 sm:px-5 py-3 border-b border-white/[0.06] flex items-center gap-1.5 overflow-x-auto">
-            {filters.map((f) => (
-              <button
-                key={f.id}
-                onClick={() => setFilter(f.id)}
-                className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium whitespace-nowrap transition-colors ${
-                  filter === f.id
-                    ? "bg-violet-600/15 text-violet-300 border border-violet-500/25"
-                    : "text-white/35 hover:text-white/60 hover:bg-white/[0.04] border border-transparent"
-                }`}
-              >
-                {f.label}
-                <span className={`text-[10px] tabular-nums px-1.5 py-px rounded-full ${filter === f.id ? "bg-violet-500/25 text-violet-200" : "bg-white/[0.06] text-white/30"}`}>
-                  {f.count}
-                </span>
-              </button>
-            ))}
-          </div>
+        <div className="space-y-6">
+          {state === "error" && (
+            <div role="alert" className="flex items-center gap-3 rounded-xl border border-red-500/25 bg-red-500/[0.08] px-4 py-3 text-[13px] text-red-200">
+              <AlertCircle size={15} className="flex-shrink-0" /> <span className="flex-1">Your posts couldn&apos;t be loaded. They&apos;re safe; this is a connection problem.</span>
+              <button type="button" onClick={() => { setState("loading"); void load(); }} className="font-semibold text-white hover:underline">Try again</button>
+            </div>
+          )}
 
-          {posts.length === 0 ? (
-            <div className="px-6 py-16 text-center">
-              <div className="inline-flex p-4 bg-white/[0.03] rounded-2xl mb-4">
-                <Film size={28} className="text-white/15" />
-              </div>
-              <p className="text-white/30 text-sm mb-1 font-medium">No posts yet</p>
-              <p className="text-white/15 text-xs mb-4">Create your first scheduled post to get started</p>
-              <Link
-                href="/compose"
-                className="inline-flex items-center gap-2 px-4 py-2 bg-violet-600 hover:bg-violet-500 text-white rounded-lg text-sm font-medium transition-colors"
-              >
-                <PenSquare size={13} /> Create Post
-              </Link>
-            </div>
-          ) : visiblePosts.length === 0 ? (
-            <div className="px-6 py-14 text-center">
-              <p className="text-white/25 text-sm">No {filter} posts.</p>
-            </div>
-          ) : (
-            <div>
-              {pagedPosts.map(({ post, account }) => {
-                const mediaList: string[] = post.mediaUrls ? JSON.parse(post.mediaUrls) : [];
-                const hasVideo = mediaList.some((u) => /\.(mp4|mov|webm)/i.test(u));
-                return (
-                  <div
-                    key={post.id}
-                    className="flex items-center gap-3 px-4 sm:px-5 py-3.5 border-b border-white/[0.04] hover:bg-white/[0.02] group transition-colors last:border-0"
-                  >
-                    {/* Avatar with platform badge */}
-                    <div className="relative flex-shrink-0">
-                      {account?.avatarUrl ? (
-                        <img src={account.avatarUrl} alt="" className="w-9 h-9 rounded-full object-cover border border-white/[0.08]" />
-                      ) : (
-                        <div className="w-9 h-9 rounded-full bg-white/[0.05] border border-white/[0.08] flex items-center justify-center text-sm">
-                          {platformIcon(post.platform)}
-                        </div>
-                      )}
-                      <span className="absolute -bottom-1 -right-1 w-4 h-4 rounded-full bg-d12 flex items-center justify-center text-[9px] leading-none">
-                        {platformIcon(post.platform)}
+          {(failed.length > 0 || overdue.length > 0 || soonDrafts.length > 0) && (
+            <section aria-label="Needs attention" className="space-y-2">
+              {failed.length > 0 && (
+                <Notice tone="red" icon={AlertCircle} action="Fix it" onAction={() => (failed.length === 1 ? setOpenId(failed[0].post.id) : show("failed"))}>
+                  {failed.length === 1 ? <>“{nameOf(failed[0].post)}” didn&apos;t go out.</> : `${failed.length} posts didn't go out.`}
+                </Notice>
+              )}
+              {overdue.length > 0 && (
+                <Notice tone="amber" icon={Clock} action={publishing ? "Publishing…" : "Publish now"} busy={publishing} onAction={publishOverdue}>
+                  {overdue.length === 1 ? "1 post should have gone out by now." : `${overdue.length} posts should have gone out by now.`}
+                  {publishError && <span className="block text-red-300 mt-0.5">{publishError}</span>}
+                </Notice>
+              )}
+              {soonDrafts.length > 0 && (
+                <Notice tone="blue" icon={PenSquare} action="Review" onAction={() => (soonDrafts.length === 1 ? setOpenId(soonDrafts[0].post.id) : show("draft"))}>
+                  {soonDrafts.length === 1 ? "1 draft is planned for the next 2 days. It won't post until you schedule it." : `${soonDrafts.length} drafts are planned for the next 2 days. They won't post until you schedule them.`}
+                </Notice>
+              )}
+            </section>
+          )}
+
+          {isNew && (
+            <section className={cn(card, "p-5 sm:p-6")} aria-label="Get started">
+              <h2 className={cn(h2, "mb-4")}>Get your first clip out</h2>
+              <ol className="grid sm:grid-cols-3 gap-3">
+                {steps.map((s, i) => (
+                  <li key={s.href}>
+                    <Link href={s.href} className={cn("h-full flex items-start gap-3 rounded-xl border p-4 transition-colors",
+                      i === nextStep ? "border-violet-500/50 bg-violet-600/[0.1] hover:bg-violet-600/[0.16]" : "border-white/[0.07] hover:border-white/[0.16]")}>
+                      <span className={cn("w-6 h-6 rounded-full flex items-center justify-center text-[12px] font-bold flex-shrink-0", s.done ? "bg-emerald-500/20 text-emerald-300" : "bg-white/[0.08] text-white/75")}>
+                        {s.done ? <Check size={13} /> : i + 1}
                       </span>
-                    </div>
-                    <div className="flex-1 min-w-0">
-                      {postTitle(post) ? (
-                        <>
-                          <p className="text-sm text-white/80 font-medium truncate">{postTitle(post)}</p>
-                          {post.content.trim() && post.content.trim() !== postTitle(post) && (
-                            <p className="text-[12px] text-white/40 truncate">{post.content}</p>
-                          )}
-                        </>
-                      ) : (
-                        <p className="text-sm text-white/70 truncate">
-                          {post.content || (hasVideo ? "📹 Video post" : "(no caption)")}
-                        </p>
-                      )}
-                      <p className="text-[11px] text-white/25 mt-0.5">
-                        @{account?.username ?? "unknown"} · {format(new Date(post.scheduledAt), "MMM d, yyyy HH:mm")}
-                      </p>
-                      {post.status === "failed" && post.errorMessage && (
-                        <p className="text-[11px] text-red-400/70 mt-0.5 truncate">
-                          ✕ {post.errorMessage}
-                        </p>
-                      )}
-                    </div>
-                    <span className={`text-[10px] font-medium px-2 py-0.5 rounded-full flex-shrink-0 capitalize ${statusBadge(post.status)}`}>
-                      {post.status}
-                    </span>
-                    <div className="flex items-center gap-0.5 hover-reveal transition-opacity flex-shrink-0">
-                      {post.status === "failed" && (
-                        <button
-                          onClick={() => retryPost(post.id)}
-                          className="p-1.5 text-white/25 hover:text-amber-400 hover:bg-amber-500/10 rounded-lg transition-colors"
-                          title="Retry"
-                        >
-                          <RotateCcw size={13} />
-                        </button>
-                      )}
-                      {(post.status === "scheduled" || post.status === "draft" || post.status === "failed") && (
-                        <button
-                          onClick={() => openEdit(post)}
-                          className="p-1.5 text-white/25 hover:text-violet-400 hover:bg-violet-500/10 rounded-lg transition-colors"
-                          title="Edit"
-                        >
-                          <Pencil size={13} />
-                        </button>
-                      )}
-                      <button
-                        onClick={() => deletePost(post.id)}
-                        disabled={deleting === post.id}
-                        className="p-1.5 text-white/25 hover:text-red-400 hover:bg-red-500/10 rounded-lg transition-colors disabled:opacity-40"
-                        title="Delete"
-                      >
-                        {deleting === post.id ? <Loader2 size={13} className="animate-spin" /> : <Trash2 size={13} />}
-                      </button>
-                    </div>
+                      <span>
+                        <span className={cn("block text-sm font-semibold", s.done ? "text-white/55 line-through" : "text-white/90")}>{s.title}</span>
+                        <span className="block text-[12px] text-white/55 mt-0.5">{s.desc}</span>
+                      </span>
+                    </Link>
+                  </li>
+                ))}
+              </ol>
+            </section>
+          )}
+
+          {!isNew && state !== "error" && (
+            <section aria-label="Next 7 days">
+              <div className="flex items-center justify-between mb-3">
+                <h2 className={h2}>Next 7 days</h2>
+                <Link href="/calendar" className="flex items-center gap-1 text-[13px] text-violet-300 hover:text-violet-200">Open calendar <ArrowRight size={13} /></Link>
+              </div>
+              <div className="flex lg:grid lg:grid-cols-7 gap-2 overflow-x-auto pb-1 -mx-4 px-4 scroll-px-4 sm:mx-0 sm:px-0 sm:scroll-px-0 snap-x">
+                {week.map(({ day, list }, i) => (
+                  <div key={day.toISOString()} className={cn(card, "rounded-xl p-2.5 w-[138px] lg:w-auto min-w-0 flex-shrink-0 snap-start min-h-[128px] flex flex-col", i === 0 && "border-violet-500/35")}>
+                    <p className="text-[12px] mb-2"><span className="font-semibold text-white/80">{i === 0 ? "Today" : format(day, "EEE")}</span> <span className="text-white/50">{format(day, "d MMM")}</span></p>
+                    {state === "loading" ? <div className="h-6 rounded-md bg-white/[0.04] animate-pulse" /> : (
+                      <div className="space-y-1 flex-1 flex flex-col">
+                        {list.slice(0, 3).map(({ post }) => (
+                          <button key={post.id} type="button" onClick={() => setOpenId(post.id)} title={`${tone(post.status).label} · ${nameOf(post)}`}
+                            className={cn("w-full flex items-center gap-1.5 px-1.5 py-1 rounded-md text-left text-[11px] leading-tight hover:brightness-125 transition", tone(post.status).chip)}>
+                            <BrandIcon platform={post.platform} size={11} className="flex-shrink-0" />
+                            <span className="tabular-nums flex-shrink-0">{format(new Date(post.scheduledAt), "HH:mm")}</span>
+                            <span className="truncate opacity-80">{nameOf(post)}</span>
+                          </button>
+                        ))}
+                        {list.length > 3 && <Link href="/calendar" className="text-[11px] text-white/55 hover:text-white px-1.5">+{list.length - 3} more</Link>}
+                        {list.length === 0 && (
+                          <Link href={composeHref(day)} aria-label={`Plan a post for ${format(day, "EEEE d MMMM")}`}
+                            className="flex-1 flex items-center justify-center gap-1 rounded-lg border border-dashed border-white/[0.12] text-[12px] text-white/50 hover:text-violet-200 hover:border-violet-500/50 transition-colors">
+                            <Plus size={12} /> Plan
+                          </Link>
+                        )}
+                      </div>
+                    )}
                   </div>
-                );
-              })}
-              <Pagination pager={pager} />
-            </div>
+                ))}
+              </div>
+            </section>
+          )}
+
+          {resume.length > 0 && (
+            <section aria-label="Pick up where you left off">
+              <h2 className={cn(h2, "mb-3")}>Pick up where you left off</h2>
+              <div className="grid sm:grid-cols-2 lg:grid-cols-4 gap-2.5">
+                {resume.map((r) => (
+                  <Link key={r.key} href={r.href} className={cn(card, "rounded-xl p-2.5 flex items-center gap-3 min-w-0 hover:border-white/[0.18] transition-colors")}>
+                    <span className="relative w-14 h-11 rounded-lg bg-white/[0.05] overflow-hidden flex items-center justify-center flex-shrink-0">
+                      <r.icon size={16} className="text-white/50" />
+                      {/* eslint-disable-next-line @next/next/no-img-element */}
+                      {r.thumb && <img src={r.thumb} alt="" onError={(e) => { e.currentTarget.style.display = "none"; }} className="absolute inset-0 w-full h-full object-cover" />}
+                    </span>
+                    <span className="min-w-0">
+                      <span className="block text-[13px] font-medium text-white/85 truncate">{r.title}</span>
+                      <span className="block text-[11px] text-white/50 truncate">{r.kind}{r.at ? ` · ${formatDistanceToNow(r.at, { addSuffix: true })}` : ""}</span>
+                    </span>
+                  </Link>
+                ))}
+              </div>
+            </section>
+          )}
+
+          {!isNew && (
+            <section id="posts" aria-label="All posts" className={cn(card, "overflow-hidden scroll-mt-4")}>
+              <div className="px-4 sm:px-5 py-3 border-b border-white/[0.06] flex flex-wrap items-center gap-2">
+                <div className="flex gap-1 overflow-x-auto max-w-full" role="radiogroup" aria-label="Show">
+                  {tabs.map(([id, label, n]) => (
+                    <button key={id} type="button" role="radio" aria-checked={filter === id} onClick={() => { setFilter(id); pager.setPage(1); }}
+                      className={cn("h-8 flex items-center gap-1.5 px-3 rounded-lg text-[13px] font-medium whitespace-nowrap transition-colors",
+                        filter === id ? "bg-white/[0.11] text-white" : "text-white/55 hover:text-white/85 hover:bg-white/[0.04]")}>
+                      {label} <span className={cn("text-[11px] tabular-nums", id === "failed" && n > 0 ? "text-red-300" : "text-white/50")}>{n}</span>
+                    </button>
+                  ))}
+                </div>
+                <div className="relative w-full sm:w-56 sm:ml-auto">
+                  <Search size={13} className="absolute left-3 top-1/2 -translate-y-1/2 text-white/45 pointer-events-none" />
+                  <input value={query} onChange={(e) => { setQuery(e.target.value); pager.setPage(1); }} placeholder="Search posts" aria-label="Search posts"
+                    className="w-full h-9 bg-white/[0.04] border border-white/[0.08] rounded-lg pl-8 pr-8 text-[13px] text-white/85 placeholder:text-white/45 outline-none focus:border-violet-500/50" />
+                  {query && <button type="button" aria-label="Clear search" onClick={() => setQuery("")} className="absolute right-2 top-1/2 -translate-y-1/2 p-1 text-white/50 hover:text-white"><X size={13} /></button>}
+                </div>
+              </div>
+
+              {state === "loading" ? (
+                <div className="p-4 space-y-2" aria-label="Loading posts">{[0, 1, 2].map((i) => <div key={i} className="h-14 rounded-lg bg-white/[0.03] animate-pulse" />)}</div>
+              ) : visible.length === 0 ? (
+                <p className="px-6 py-12 text-center text-white/55 text-sm">
+                  {q ? `Nothing matches “${query.trim()}”.` : filter === "failed" ? "No failed posts." : filter === "all" ? "Posts will show up here." : `No ${tabs.find((t) => t[0] === filter)?.[1].toLowerCase()} posts.`}
+                </p>
+              ) : (
+                <>
+                  <ul className="divide-y divide-white/[0.04]">
+                    {pageItems.map(({ post, account }) => (
+                      <li key={post.id}>
+                        <button type="button" onClick={() => setOpenId(post.id)} className="w-full flex items-center gap-3 px-4 sm:px-5 py-3 text-left hover:bg-white/[0.03] transition-colors">
+                          <span className="w-9 h-9 rounded-lg bg-white/[0.05] border border-white/[0.07] flex items-center justify-center flex-shrink-0"><BrandIcon platform={post.platform} size={16} /></span>
+                          <span className="flex-1 min-w-0">
+                            <span className="block text-sm text-white/85 font-medium truncate">{nameOf(post)}</span>
+                            <span className={cn("block text-[12px] truncate mt-0.5", post.status === "failed" ? "text-red-300/90" : "text-white/50")}>
+                              {post.status === "failed" && post.errorMessage ? post.errorMessage : `@${account?.username ?? "unknown"} · ${format(new Date(post.scheduledAt), "d MMM yyyy, HH:mm")}`}
+                            </span>
+                          </span>
+                          <span className={cn("text-[11px] font-medium px-2 py-0.5 rounded-full flex-shrink-0", tone(post.status).chip)}>{tone(post.status).label}</span>
+                        </button>
+                      </li>
+                    ))}
+                  </ul>
+                  <Pagination pager={pager} />
+                </>
+              )}
+            </section>
           )}
         </div>
       </div>
+      {open && <PostEditModal key={open.post.id} post={open.post} username={open.account?.username} onClose={() => setOpenId(null)} onChanged={load} />}
+    </div>
+  );
+}
 
-      {/* Edit modal */}
-      {editing && (
-        <div className="fixed inset-0 bg-black/70 flex items-center justify-center z-50 p-4 backdrop-blur-sm">
-          <div className="bg-d14 border border-white/[0.08] rounded-2xl shadow-2xl w-full max-w-lg">
-            <div className="flex items-center justify-between px-5 py-4 border-b border-white/[0.06]">
-              <div className="flex items-center gap-2.5">
-                <span className="text-lg">{platformIcon(editingPost?.post.platform ?? "")}</span>
-                <h2 className="font-semibold text-white/80 text-sm">Edit Post</h2>
-              </div>
-              <button onClick={() => setEditing(null)} className="p-1.5 text-white/30 hover:text-white/60 rounded-lg hover:bg-white/[0.06] transition-colors">
-                <X size={16} />
-              </button>
-            </div>
-
-            <div className="px-5 py-4 space-y-4">
-              {isYoutube && (
-                <div>
-                  <label className="block text-xs font-medium text-white/40 mb-1.5">Video Title</label>
-                  <DInput
-                    type="text"
-                    value={editing.videoTitle}
-                    onChange={(e) => setEditing((s) => s && ({ ...s, videoTitle: e.target.value }))}
-                    maxLength={100}
-                  />
-                </div>
-              )}
-              <div>
-                <label className="block text-xs font-medium text-white/40 mb-1.5">
-                  {isYoutube ? "Description / Caption" : "Content"}
-                </label>
-                <DTextarea
-                  rows={5}
-                  value={editing.content}
-                  onChange={(e) => setEditing((s) => s && ({ ...s, content: e.target.value }))}
-                />
-              </div>
-              <div>
-                <label className="block text-xs font-medium text-white/40 mb-1.5">Scheduled for</label>
-                <DInput
-                  type="datetime-local"
-                  value={editing.scheduledAt}
-                  onChange={(e) => setEditing((s) => s && ({ ...s, scheduledAt: e.target.value }))}
-                  className="w-auto"
-                />
-              </div>
-            </div>
-
-            <div className="flex justify-end gap-2.5 px-5 py-4 border-t border-white/[0.06]">
-              <button
-                onClick={() => setEditing(null)}
-                className="px-4 py-2 text-sm text-white/50 bg-white/[0.05] border border-white/[0.07] rounded-lg hover:bg-white/[0.08] transition-colors"
-              >
-                Cancel
-              </button>
-              <button
-                onClick={saveEdit}
-                disabled={saving}
-                className="flex items-center gap-2 px-4 py-2 text-sm bg-violet-600 hover:bg-violet-500 text-white rounded-lg disabled:opacity-50 font-medium transition-colors"
-              >
-                {saving ? <Loader2 size={13} className="animate-spin" /> : <Save size={13} />}
-                {saving ? "Saving…" : "Save changes"}
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
+const NOTICE = {
+  red: "border-red-500/30 bg-red-500/[0.08] text-red-100",
+  amber: "border-amber-500/30 bg-amber-500/[0.08] text-amber-100",
+  blue: "border-sky-500/25 bg-sky-500/[0.07] text-sky-100",
+};
+function Notice({ tone: t, icon: Icon, action, onAction, busy, children }: {
+  tone: keyof typeof NOTICE; icon: typeof Film; action: string; onAction: () => void; busy?: boolean; children: React.ReactNode;
+}) {
+  return (
+    <div className={cn("flex items-center gap-3 rounded-xl border pl-4 pr-2 py-2 text-[13px]", NOTICE[t])}>
+      <Icon size={15} className="flex-shrink-0 opacity-80" />
+      <p className="flex-1 min-w-0 leading-snug">{children}</p>
+      <button type="button" onClick={onAction} disabled={busy} className="flex items-center gap-1.5 h-8 px-3 rounded-lg bg-white/[0.1] hover:bg-white/[0.17] font-semibold text-white whitespace-nowrap disabled:opacity-60 transition-colors">
+        {busy && <Loader2 size={12} className="animate-spin" />}{action}
+      </button>
     </div>
   );
 }

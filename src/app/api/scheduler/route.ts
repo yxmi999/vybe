@@ -18,7 +18,7 @@ async function handle(scope: { userId?: number } = {}) {
   const out: Record<string, unknown> = {};
 
   try {
-    await runScheduler();
+    await runScheduler(scope.userId);
   } catch (err) {
     console.error("[scheduler] runScheduler error:", err);
     errors.push(`scheduler: ${err instanceof Error ? err.message : String(err)}`);
@@ -58,8 +58,8 @@ export async function GET(req: NextRequest) {
   return handle();
 }
 
-// Manual trigger from the dashboard (requires session). Auto-replies only run
-// for the signed-in user's rules.
+// Manual trigger from the dashboard (requires session). Only touches the
+// signed-in user's own posts and auto-reply rules.
 export async function POST() {
   const session = await getServerSession();
   if (!session) return NextResponse.json({ error: "Unauthorized" }, { status: 401 });

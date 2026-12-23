@@ -193,10 +193,16 @@ export default function AutoClipperPage() {
       if (typeof d?.id !== "number") return;
       setUserId(d.id);
       setScans(listScans<ScanData>(d.id));
+      // ?scan= opens one straight from the dashboard.
+      const wanted = new URLSearchParams(window.location.search).get("scan");
+      if (!wanted) return;
+      openScan(wanted, d.id);
+      window.history.replaceState(null, "", "/auto-clipper");
     }).catch(() => {});
     fetch("/api/clips/usage").then((r) => (r.ok ? r.json() : null))
       .then((d) => setLimitedPlan(typeof d?.limit === "number")).catch(() => {});
     return () => scanAbort.current?.abort();
+  // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   // ── "Schedule a week" batch: cut + render the top moments and spread them
@@ -258,8 +264,8 @@ export default function AutoClipperPage() {
   }
 
   // Reopen a finished scan with its adjustments and previews.
-  function openScan(id: string) {
-    const d = userId == null ? null : listScans<ScanData>(userId).find((x) => x.id === id)?.data;
+  function openScan(id: string, owner = userId) {
+    const d = owner == null ? null : listScans<ScanData>(owner).find((x) => x.id === id)?.data;
     if (!d) return;
     stopScan();
     setPlatform(d.platform); setMode("vod"); setError(""); setSearched(false);

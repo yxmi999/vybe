@@ -4,29 +4,20 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import {
-  addHours, addMonths, eachDayOfInterval, endOfMonth, endOfWeek, format, isBefore, isSameDay, isSameMonth,
-  startOfDay, startOfHour, startOfMonth, startOfWeek, subMonths,
+  addMonths, eachDayOfInterval, endOfMonth, endOfWeek, format, isBefore, isSameDay, isSameMonth,
+  startOfDay, startOfMonth, startOfWeek, subMonths,
 } from "date-fns";
 import { AlertCircle, ChevronLeft, ChevronRight, Loader2, Plus, X } from "lucide-react";
 import { BrandIcon } from "@/components/BrandIcon";
 import PageHeader from "@/components/PageHeader";
 import PostEditModal, { type EditablePost } from "@/components/PostEditModal";
 import { PLATFORM_LABEL } from "@/lib/post-targets";
-import { postLabel } from "@/lib/post-title";
+import { composeHref, nameOf, tone } from "@/lib/post-status";
 import { cn, parseJsonResponse } from "@/lib/utils";
 
 type Row = { post: EditablePost; account: { username: string } | null };
 
-const TONE: Record<string, { chip: string; dot: string; label: string }> = {
-  scheduled: { chip: "bg-sky-500/20 text-sky-100", dot: "bg-sky-400", label: "Scheduled" },
-  publishing: { chip: "bg-violet-500/25 text-violet-100", dot: "bg-violet-400", label: "Going out" },
-  published: { chip: "bg-emerald-500/20 text-emerald-100", dot: "bg-emerald-400", label: "Posted" },
-  failed: { chip: "bg-rose-500/20 text-rose-100", dot: "bg-rose-400", label: "Failed" },
-  draft: { chip: "bg-white/[0.09] text-white/70 border border-dashed border-white/15", dot: "bg-white/40", label: "Draft" },
-};
-const tone = (s: string) => TONE[s] ?? TONE.draft;
 const movable = (s: string) => s === "scheduled" || s === "draft";
-const nameOf = (p: EditablePost) => postLabel(p) || "Untitled post";
 
 async function send(id: number, scheduledAt: string) {
   const res = await fetch("/api/posts", {
@@ -34,14 +25,6 @@ async function send(id: number, scheduledAt: string) {
   });
   const data = await parseJsonResponse(res);
   if (!res.ok) throw new Error(data.error ?? "Couldn't move this post");
-}
-
-/** Compose link for a day: noon, or the next hour when noon has passed. */
-function composeHref(day: Date) {
-  const noon = new Date(day); noon.setHours(12, 0, 0, 0);
-  const now = new Date();
-  const at = noon > now ? noon : startOfHour(addHours(now, 1));
-  return `/compose?date=${format(at, "yyyy-MM-dd")}&time=${format(at, "HH:mm")}`;
 }
 
 export default function CalendarPage() {
