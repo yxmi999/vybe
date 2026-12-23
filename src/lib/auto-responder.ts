@@ -16,7 +16,7 @@ import { eq, and, gte, isNotNull, desc, inArray, sql } from "drizzle-orm";
 import * as youtube from "./platforms/youtube";
 import * as instagram from "./platforms/instagram";
 import { getFreshInstagramToken } from "./instagram-account";
-import { getFreshYoutubeToken } from "./post-metrics";
+import { getFreshYoutubeToken } from "./account-tokens";
 import {
   AUTO_REPLY_PLATFORMS, MAX_REPLIES_PER_RUN, MAX_REPLIES_PER_DAY, POST_WINDOW_DAYS, MAX_POSTS_PER_RUN,
   MAX_TEMPLATE_LENGTH, parseKeywords, matchesKeywords, pickVariant, renderReply, parseDbTime,

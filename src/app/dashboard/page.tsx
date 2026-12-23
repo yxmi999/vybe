@@ -3,6 +3,7 @@
 // up again, and every post.
 import { useCallback, useEffect, useState } from "react";
 import Link from "next/link";
+import { useRouter } from "next/navigation";
 import { addDays, format, formatDistanceToNow, isSameDay, startOfDay } from "date-fns";
 import {
   AlertCircle, ArrowRight, Check, Clapperboard, Clock, Film, Loader2, PenSquare, Plus, Search, Wand2, X,
@@ -43,7 +44,9 @@ function unfinished(userId: number): Resume[] {
 export default function Dashboard() {
   const [rows, setRows] = useState<Row[]>([]);
   const [state, setState] = useState<"loading" | "ready" | "error">("loading");
+  const router = useRouter();
   const [accountCount, setAccountCount] = useState<number | null>(null);
+  const [broken, setBroken] = useState<{ username: string }[]>([]); // accounts that lost their connection
   const [user, setUser] = useState<{ id: number; name: string | null; email: string } | null>(null);
   const [resume, setResume] = useState<Resume[]>([]);
   const [filter, setFilter] = useState<Filter>("all");
@@ -66,7 +69,7 @@ export default function Dashboard() {
 
   useEffect(() => {
     const t = setTimeout(load, 0);
-    fetch("/api/accounts").then((r) => (r.ok ? r.json() : null)).then((d) => { if (Array.isArray(d)) setAccountCount(d.length); }).catch(() => {});
+    fetch("/api/accounts").then((r) => (r.ok ? r.json() : null)).then((d) => { if (Array.isArray(d)) { setAccountCount(d.length); setBroken(d.filter((a) => a.needsReconnect)); } }).catch(() => {});
     fetch("/api/auth/me").then((r) => (r.ok ? r.json() : null)).then((d) => {
       if (typeof d?.id !== "number") return;
       setUser(d);
@@ -122,7 +125,7 @@ export default function Dashboard() {
 
   // First run: three steps, until the first post is planned.
   const steps = [
-    { done: (accountCount ?? 0) > 0, href: "/accounts", title: "Connect an account", desc: "YouTube, TikTok, Instagram or X" },
+    { done: (accountCount ?? 0) > 0, href: "/accounts", title: "Connect an account", desc: "YouTube or Instagram" },
     { done: resume.length > 0 || rows.length > 0, href: "/auto-clipper", title: "Make your first clip", desc: "Scan a stream for its best moments" },
     { done: false, href: "/compose", title: "Schedule it", desc: "Pick a time and Vybe posts it for you" },
   ];
@@ -155,8 +158,13 @@ export default function Dashboard() {
             </div>
           )}
 
-          {(failed.length > 0 || overdue.length > 0 || soonDrafts.length > 0) && (
+          {(broken.length > 0 || failed.length > 0 || overdue.length > 0 || soonDrafts.length > 0) && (
             <section aria-label="Needs attention" className="space-y-2">
+              {broken.length > 0 && (
+                <Notice tone="red" icon={AlertCircle} action="Reconnect" onAction={() => router.push("/accounts")}>
+                  {broken.length === 1 ? `@${broken[0].username.replace(/^@/, "")} lost its connection, so nothing can post there.` : `${broken.length} accounts lost their connection, so nothing can post there.`}
+                </Notice>
+              )}
               {failed.length > 0 && (
                 <Notice tone="red" icon={AlertCircle} action="Fix it" onAction={() => (failed.length === 1 ? setOpenId(failed[0].post.id) : show("failed"))}>
                   {failed.length === 1 ? <>“{nameOf(failed[0].post)}” didn&apos;t go out.</> : `${failed.length} posts didn't go out.`}

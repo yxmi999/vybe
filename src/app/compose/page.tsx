@@ -23,7 +23,7 @@ import { loadComposeDraft, saveComposeDraft } from "@/lib/compose-draft";
 import { CAPTION_LIMIT, PLATFORM_LABEL } from "@/lib/post-targets";
 import { cn, safeFetch } from "@/lib/utils";
 
-type Account = { id: number; platform: string; username: string; isActive: boolean };
+type Account = { id: number; platform: string; username: string; isActive: boolean; needsReconnect?: boolean };
 type When = "now" | "schedule" | "custom";
 type Result = { postId: number; accountId: number | null; platform: string; status: string | null; scheduledAt: string; errorMessage: string | null };
 
@@ -306,6 +306,7 @@ function ComposeInner() {
     return null;
   }
   const tileNote = (a: Account): string | undefined => {
+    if (a.needsReconnect) return "Lost its connection. Reconnect it on the Accounts page before this goes out.";
     const p = problemFor(a);
     if (p) return p;
     if (a.platform === "tiktok") return tiktokMode === "inbox" ? "Goes to your TikTok inbox as a draft — TikTok notifies you to finish posting." : "Opens TikTok's posting screen after the others go out.";

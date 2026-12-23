@@ -21,7 +21,9 @@ export function getAuthUrl(state: string) {
     ].join(" "),
     include_granted_scopes: "true",
     access_type: "offline",
-    prompt: "consent",
+    // Always ask which Google account: "Add another" would otherwise silently
+    // pick the one that's already connected.
+    prompt: "select_account consent",
     state,
   });
   return `${OAUTH_BASE}?${params}`;

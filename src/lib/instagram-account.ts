@@ -2,6 +2,7 @@ import { db } from "./db";
 import { accounts } from "./schema";
 import { eq } from "drizzle-orm";
 import * as instagram from "./platforms/instagram";
+import { markConnectionDead } from "./account-tokens";
 
 type Account = typeof accounts.$inferSelect;
 
@@ -27,11 +28,18 @@ export async function getFreshInstagramToken(account: Account): Promise<string> 
       .where(eq(accounts.id, account.id));
     return t.accessToken;
   } catch (err) {
+    if (isInstagramRevoked(err)) {
+      await markConnectionDead(account);
+      throw new Error("Your Instagram connection expired. Reconnect Instagram on the Accounts page.");
+    }
     // Still valid — use it and try extending again next time.
     console.warn("[instagram] token refresh failed:", err instanceof Error ? err.message : err);
     return account.accessToken;
   }
 }
+
+/** Access was removed or the token died; only reconnecting helps. */
+export const isInstagramRevoked = (err: unknown) => err instanceof instagram.InstagramApiError && err.code === 190;
 
 /** Human-readable text for common Instagram Graph API errors. */
 export function instagramErrorMessage(err: unknown): string {

@@ -1,9 +1,12 @@
 import { NextRequest, NextResponse } from "next/server";
 import { db } from "@/lib/db";
-import { accounts, publicAccountColumns } from "@/lib/schema";
-import { eq, and, ne } from "drizzle-orm";
+import { accounts, autoPilots, autoResponses, posts, publicAccountColumns } from "@/lib/schema";
+import { eq, and, ne, count, min } from "drizzle-orm";
 import { getServerSession } from "@/lib/auth";
 import * as tiktok from "@/lib/platforms/tiktok";
+import { connectionState } from "@/lib/account-tokens";
+import { ensureAutoPilotColumns } from "@/lib/auto-pilot";
+import { parseTargets } from "@/lib/post-targets";
 
 async function auth() {
   const session = await getServerSession();
@@ -11,16 +14,38 @@ async function auth() {
   return session;
 }
 
-export async function GET() {
+// The accounts that can be used right now, or with ?all=1 (the Accounts page)
+// every one, including paused and disconnected, with what depends on it.
+export async function GET(req: NextRequest) {
   const session = await auth();
   if (!session) return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+  const all = req.nextUrl.searchParams.get("all") === "1";
 
   const rows = await db
-    .select(publicAccountColumns)
+    .select({ pub: publicAccountColumns, full: accounts })
     .from(accounts)
-    .where(and(eq(accounts.userId, session.userId), ne(accounts.isActive, false)))
+    .where(and(eq(accounts.userId, session.userId), all ? undefined : ne(accounts.isActive, false)))
     .orderBy(accounts.createdAt);
-  return NextResponse.json(rows);
+  const list = rows.map(({ pub, full }) => ({ ...pub, ...connectionState(full) }));
+  if (!all) return NextResponse.json(list);
+
+  await ensureAutoPilotColumns();
+  const [planned, pilots, rules] = await Promise.all([
+    db.select({ id: posts.accountId, n: count(), next: min(posts.scheduledAt) }).from(posts)
+      .innerJoin(accounts, eq(posts.accountId, accounts.id))
+      .where(and(eq(accounts.userId, session.userId), eq(posts.status, "scheduled"))).groupBy(posts.accountId),
+    db.select().from(autoPilots).where(and(eq(autoPilots.userId, session.userId), eq(autoPilots.enabled, true))),
+    db.select({ id: autoResponses.accountId, n: count() }).from(autoResponses)
+      .innerJoin(accounts, eq(autoResponses.accountId, accounts.id))
+      .where(and(eq(accounts.userId, session.userId), eq(autoResponses.isActive, true))).groupBy(autoResponses.accountId),
+  ]);
+  return NextResponse.json(list.map((a) => ({
+    ...a,
+    scheduled: planned.find((p) => p.id === a.id)?.n ?? 0,
+    nextPostAt: planned.find((p) => p.id === a.id)?.next ?? null,
+    pilots: pilots.filter((p) => parseTargets(p.targets, p.targetAccountId).some((t) => t.accountId === a.id)).map((p) => p.channel),
+    replyRules: rules.find((r) => r.id === a.id)?.n ?? 0,
+  })));
 }
 
 export async function DELETE(req: NextRequest) {
@@ -55,6 +80,7 @@ export async function PATCH(req: NextRequest) {
   const where = isActive
     ? and(eq(accounts.id, id), eq(accounts.userId, session.userId), ne(accounts.accessToken, ""))
     : and(eq(accounts.id, id), eq(accounts.userId, session.userId));
-  await db.update(accounts).set({ isActive: !!isActive }).where(where);
+  const changed = await db.update(accounts).set({ isActive: !!isActive }).where(where).returning({ id: accounts.id });
+  if (!changed.length) return NextResponse.json({ error: isActive ? "This account is disconnected. Reconnect it to use it again." : "Account not found" }, { status: 409 });
   return NextResponse.json({ ok: true });
 }

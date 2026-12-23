@@ -20,7 +20,10 @@ export async function GET(req: NextRequest) {
   const code = searchParams.get("code");
   const rawState = searchParams.get("state");
 
-  if (!code) {
+  const oauthError = searchParams.get("error");
+
+  // Cancelling comes back with an error and no code: don't start over.
+  if (!code && !oauthError) {
     const client: OAuthClient = searchParams.get("client") === "mobile" ? "mobile" : "web";
     const session = await getServerSession();
     if (!session) {
@@ -40,6 +43,11 @@ export async function GET(req: NextRequest) {
 
     if (client === "mobile") return withCors(NextResponse.json({ url }));
     return NextResponse.redirect(url);
+  }
+
+  if (!code) {
+    const from = rawState ? decodeState(rawState, "twitter") : null;
+    return NextResponse.redirect(accountsRedirect(from?.client ?? "web", APP_URL, `error=twitter&detail=${encodeURIComponent(searchParams.get("error_description") ?? oauthError ?? "cancelled")}`));
   }
 
   // Callback — read userId (and client, PKCE verifier) from state, no session cookie needed
@@ -88,7 +96,8 @@ export async function GET(req: NextRequest) {
     if (existing.length > 0) {
       await db.update(accounts).set({
         accessToken: tokens.access_token,
-        refreshToken: tokens.refresh_token ?? null,
+        // Not always sent again on a reconnect; the stored one still works then.
+        ...(tokens.refresh_token ? { refreshToken: tokens.refresh_token } : {}),
         tokenExpiry,
         isActive: true,
         username: profile.username,
@@ -109,7 +118,7 @@ export async function GET(req: NextRequest) {
       });
     }
 
-    return NextResponse.redirect(accountsRedirect(parsed.client, APP_URL, "connected=twitter"));
+    return NextResponse.redirect(accountsRedirect(parsed.client, APP_URL, `connected=twitter&name=${encodeURIComponent(profile.username)}`));
   } catch (err) {
     console.error("[twitter oauth] callback error:", err);
     return NextResponse.redirect(accountsRedirect(parsed.client, APP_URL, "error=twitter"));

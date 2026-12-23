@@ -55,7 +55,7 @@ export async function GET(req: NextRequest) {
     const tokens = await youtube.exchangeCode(code);
     const channel = await youtube.getChannel(tokens.access_token);
 
-    if (!channel) throw new Error("Could not fetch YouTube channel info");
+    if (!channel) throw new Error("This Google account has no YouTube channel. Create one on YouTube, or pick another account.");
 
     const tokenExpiry = Math.floor(Date.now() / 1000) + (tokens.expires_in ?? 3600);
 
@@ -72,7 +72,8 @@ export async function GET(req: NextRequest) {
     if (existing.length > 0) {
       await db.update(accounts).set({
         accessToken: tokens.access_token,
-        refreshToken: tokens.refresh_token ?? null,
+        // Not always sent again on a reconnect; the stored one still works then.
+        ...(tokens.refresh_token ? { refreshToken: tokens.refresh_token } : {}),
         tokenExpiry,
         isActive: true,
         username: channel.snippet.customUrl ?? channel.snippet.title,
@@ -93,7 +94,7 @@ export async function GET(req: NextRequest) {
       });
     }
 
-    return NextResponse.redirect(accountsRedirect(parsed.client, APP_URL, "connected=youtube"));
+    return NextResponse.redirect(accountsRedirect(parsed.client, APP_URL, `connected=youtube&name=${encodeURIComponent(channel.snippet.title)}`));
   } catch (err: unknown) {
     const detail = (err as { response?: { data?: unknown } })?.response?.data;
     console.error("[youtube oauth] callback error:", detail ?? err);

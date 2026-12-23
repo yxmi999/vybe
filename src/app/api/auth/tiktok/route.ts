@@ -21,7 +21,8 @@ export async function GET(req: NextRequest) {
   const rawState = searchParams.get("state");
   const oauthError = searchParams.get("error");
 
-  if (!code) {
+  // Cancelling comes back with an error and no code: don't start over.
+  if (!code && !oauthError) {
     const client: OAuthClient = searchParams.get("client") === "mobile" ? "mobile" : "web";
     const session = await getServerSession();
     if (!session) {
@@ -49,7 +50,7 @@ export async function GET(req: NextRequest) {
     return NextResponse.redirect(target);
   }
 
-  if (!parsed) {
+  if (!parsed || !code) {
     return NextResponse.redirect(`${APP_URL}/accounts?error=tiktok&detail=invalid_state`);
   }
   if (await stateOwnerMismatch(parsed.userId)) {
@@ -97,7 +98,7 @@ export async function GET(req: NextRequest) {
       });
     }
 
-    return NextResponse.redirect(accountsRedirect(parsed.client, APP_URL, "connected=tiktok"));
+    return NextResponse.redirect(accountsRedirect(parsed.client, APP_URL, `connected=tiktok&name=${encodeURIComponent(profile.display_name)}`));
   } catch (err: unknown) {
     const detail = (err as { response?: { data?: unknown } })?.response?.data;
     console.error("[tiktok oauth] callback error:", detail ?? err);
