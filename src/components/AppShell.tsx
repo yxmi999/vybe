@@ -19,7 +19,8 @@ export default function AppShell({ children }: { children: React.ReactNode }) {
     <div className="flex min-h-screen">
       <Sidebar />
       {/* pt-14 on mobile clears the fixed top bar; min-w-0 lets children shrink instead of overflowing */}
-      <main className="flex-1 min-w-0 overflow-auto pt-14 md:pt-0">
+      {/* A page marked data-fill-viewport (the editor) shares one screen with the banner instead of being pushed below the fold by it */}
+      <main className="flex-1 min-w-0 overflow-auto pt-14 md:pt-0 lg:has-[[data-fill-viewport]]:flex lg:has-[[data-fill-viewport]]:flex-col lg:has-[[data-fill-viewport]]:h-dvh">
         <VerifyEmailBanner />
         {children}
       </main>

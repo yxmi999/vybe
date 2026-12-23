@@ -32,7 +32,8 @@ import { textStyleCss, GlowDot, Section, DInput, DSlider, TransportBtn, Shortcut
 import { ZoomBox, thinKeys } from "./ZoomBox";
 
 type ZoomMove = "punch" | "pushIn" | "pullOut" | "panRight" | "panLeft" | "panDown" | "panUp" | "drift";
-import { useHistory } from "./useHistory";
+import { useAutoHistory } from "./useHistory";
+import { listDrafts, saveDraft, deleteDraft, type EditDraft } from "@/lib/edit-drafts";
 import { SubtitlePanel } from "./SubtitlePanel";
 import { ClipTimeline, type TrackItem, type TrackItemType, type TrackPatch } from "./ClipTimeline";
 import { EmptyState } from "./EmptyState";
@@ -63,6 +64,40 @@ async function loadMediaBytes(u: string): Promise<Uint8Array> {
     try { return await read(u); } catch { /* fall through to the proxy */ }
   }
   return read(`/api/clips/proxy?url=${encodeURIComponent(u)}`);
+}
+
+type EditState = {
+  clips: Clip[]; caption: string; captionX: number; captionY: number; captionSize: number; textStyle: TextStyle;
+  cropAspect: AspectKey; cropFill: "crop" | "blur" | "split"; cropX: number; cropKeys: CropKeyframe[]; cropSmooth: boolean;
+  zoom: number; zoomKeys: ZoomKeyframe[]; zoomSmooth: boolean; zoomX: number; zoomY: number; split: SplitConfig;
+  speed: number; brightness: number; contrast: number; saturation: number; colorFilter: ColorFilterKey; mirror: boolean;
+  fadeIn: number; fadeOut: number; vignette: boolean; loudnorm: boolean; captionStart: number; captionEnd: number;
+  effects: EffectSegment[]; volumeKeys: VolumeKeyframe[]; videoVolume: number; videoPitch: number;
+  introText: string; outroText: string; subtitles: Subtitle[]; subtitleLang: string;
+  subtitleStyle: "classic" | "karaoke" | "word"; subtitleHighlight: string; subtitleEmoji: boolean;
+  subtitleX: number; subtitleY: number; subtitleSize: number; subtitleLook: SubtitleLook;
+};
+
+// Everything needed to reopen a project (Back to editor, exports, autosave).
+type EditSessionData = {
+  clip: ClipInfo;
+  localVideoUrl: string;
+  edit: EditState;
+  music: { fileName: string; serverUrl: string; volume: number; duration: number } | null;
+  assets: AssetItem[];
+};
+
+/** Same edit? Upload progress (server URLs, spinners) doesn't count as a change. */
+function sameHistory<T extends { assets: AssetItem[]; musicServerUrl: string }>(a: T, b: T): boolean {
+  for (const k of Object.keys(a) as (keyof T)[]) {
+    if (k === "assets" || k === "musicServerUrl") continue;
+    if (!Object.is(a[k], b[k])) return false;
+  }
+  return a.assets === b.assets || (a.assets.length === b.assets.length && a.assets.every((x, i) => {
+    const y = b.assets[i];
+    return x.id === y.id && x.timestamp === y.timestamp && x.duration === y.duration
+      && x.volume === y.volume && x.x === y.x && x.y === y.y && x.scale === y.scale;
+  }));
 }
 
 type EditorTab = "ai" | "edit" | "frame" | "text" | "look" | "audio" | "media";
@@ -151,6 +186,18 @@ function ClipsInner() {
   const zoomLiveRef = useRef({ z: 1, x: 50, y: 50 });   // latest box values (recorder reads this)
   const zoomHoldRef = useRef(false);                     // box drag in progress
   const [draggingCaption, setDraggingCaption] = useState(false);
+  // Text dragged in the preview sticks to the frame's centre lines (Alt = free).
+  const [snapGuides, setSnapGuides] = useState({ x: false, y: false });
+  function dragTextTo(e: React.PointerEvent, setX: (v: number) => void, setY: (v: number) => void) {
+    const stage = (e.currentTarget as HTMLElement).parentElement;
+    if (!stage) return;
+    const r = stage.getBoundingClientRect();
+    const x = Math.max(5, Math.min(95, ((e.clientX - r.left) / r.width) * 100));
+    const y = Math.max(5, Math.min(95, ((e.clientY - r.top) / r.height) * 100));
+    const sx = !e.altKey && Math.abs(x - 50) < 2.5, sy = !e.altKey && Math.abs(y - 50) < 2;
+    setX(sx ? 50 : x); setY(sy ? 50 : y);
+    setSnapGuides((g) => (g.x === sx && g.y === sy ? g : { x: sx, y: sy }));
+  }
 
   const cropEnabled = cropAspect !== "original";
   const blurFill = cropEnabled && cropFill === "blur";
@@ -222,6 +269,9 @@ function ClipsInner() {
   const [localVideoUrl, setLocalVideoUrl] = useState("");
   const [blobVideoUrl,  setBlobVideoUrl]  = useState(""); // original blob: URL – avoids re-downloading for FFmpeg
   const [saveError, setSaveError]     = useState("");
+  const [uploadError, setUploadError] = useState(""); // the opened file never reached the server
+  const retryFileRef = useRef<File | null>(null);
+  const [mediaError, setMediaError]   = useState(""); // the browser couldn't open the video
   const [saving, setSaving]           = useState(false);
   const [uploading, setUploading]     = useState(false);
   const [downloading, setDownloading] = useState(false);
@@ -274,10 +324,6 @@ function ClipsInner() {
   const [coverLoading, setCoverLoading] = useState(false);
   const [cover, setCover] = useState<{ url: string; hooks: string[]; chosenHook: string; frameTime: number; reason: string } | null>(null);
   const [reframeLoading, setReframeLoading] = useState(false);  // auto face-tracking reframe in flight
-  // Full-state undo/redo stack — covers every AI edit AND every manual
-  // structural op (split/delete/reorder/trim-edge, subtitle edits). Pushed
-  // right before applying each change; see captureEditState/restoreEditState.
-  const history = useHistory<ReturnType<typeof captureEditState>>();
 
   // ── AI video generation (Veo) ──
 
@@ -303,6 +349,78 @@ function ClipsInner() {
   const [highlights, setHighlights]   = useState<Highlight[]>([]);
   const [analyzing, setAnalyzing]     = useState(false);
   const [highlightMsg, setHighlightMsg] = useState("");
+  // ── Undo/redo + project identity ──
+  // Tighten swaps the source file; each version gets a key so undoing past a
+  // tighten brings the original video back along with its cuts.
+  const [sourceKey, setSourceKey] = useState("");
+  const sourcesRef = useRef<Record<string, { clip: ClipInfo; localVideoUrl: string; blobVideoUrl: string }>>({});
+  useEffect(() => {
+    if (clip) sourcesRef.current[sourceKey] = { clip, localVideoUrl, blobVideoUrl };
+  }, [clip, localVideoUrl, blobVideoUrl, sourceKey]);
+  // Source position to seek to once a swapped-in video has loaded.
+  const pendingSourceSeek = useRef<number | null>(null);
+  // Uploads finish at their own pace, so undo looks up the final URL here
+  // (local blob URL → server URL; "" while in flight, missing = failed).
+  const uploadsRef = useRef<Record<string, string>>({});
+  const musicLocalRef = useRef("");
+  musicLocalRef.current = musicLocalUrl;
+  const history = useAutoHistory(captureHistory(), {
+    ready: !!clip && clips.length > 0,
+    busy: aiLoading || autoLoading || tightenLoading,
+    same: sameHistory,
+  });
+  const aiDepthRef = useRef(0); // history depth just before the last AI edit
+
+  // ── Autosave ──
+  const [userId, setUserId] = useState<number | null>(null);
+  const [drafts, setDrafts] = useState<EditDraft<EditSessionData>[]>([]);
+  const [draftSaved, setDraftSaved] = useState(false);
+  const draftIdRef = useRef("");
+  useEffect(() => {
+    fetch("/api/auth/me")
+      .then((x) => (x.ok ? x.json() : null))
+      .then((d) => {
+        if (typeof d?.id !== "number") return;
+        setUserId(d.id);
+        setDrafts(listDrafts<EditSessionData>(d.id));
+      })
+      .catch(() => {});
+  }, []);
+  function saveDraftNow() {
+    if (userId == null || !clip || !draftIdRef.current) return;
+    const data = buildEditSession();
+    // Not on the server yet (still uploading): saved as soon as it is.
+    setDraftSaved(!!data && saveDraft(userId, {
+      id: draftIdRef.current, title: clip.title, thumbnailUrl: clip.thumbnailUrl,
+      duration: timelineDuration / (speed || 1), data,
+    }));
+  }
+  const saveDraftRef = useRef(saveDraftNow);
+  saveDraftRef.current = saveDraftNow;
+  const edited = history.version > 0;
+  useEffect(() => {
+    if (!edited) return;
+    const t = setTimeout(() => saveDraftRef.current(), 300);
+    return () => clearTimeout(t);
+  }, [edited, history.version, localVideoUrl, userId, clip?.title]);
+  // Leaving within the settle window must not drop the last change.
+  const editedRef = useRef(edited);
+  editedRef.current = edited;
+  useEffect(() => {
+    const flush = () => { if (editedRef.current) saveDraftRef.current(); };
+    window.addEventListener("pagehide", flush);
+    return () => { window.removeEventListener("pagehide", flush); flush(); };
+  }, []);
+  // An upload or an in-browser export dies with the tab, so ask first. Server
+  // renders carry on by themselves.
+  const wouldLoseWork = uploading || (processing && processPhase !== "rendering");
+  useEffect(() => {
+    if (!wouldLoseWork) return;
+    const ask = (e: BeforeUnloadEvent) => { e.preventDefault(); };
+    window.addEventListener("beforeunload", ask);
+    return () => window.removeEventListener("beforeunload", ask);
+  }, [wouldLoseWork]);
+
   // Accordion: at most one inspector section open at a time (keeps the panel tidy).
   const [openSection, setOpenSection] = useState<string | null>(null);
   const sec = (id: string) => ({
@@ -336,30 +454,45 @@ function ClipsInner() {
     // real <video> element's own currentTime stays source-absolute (there's one
     // underlying file; the timeline is just cuts/order over it) — map on every
     // tick via the clip the playhead is actually inside (ownerClipIdRef).
-    const onTime = () => {
-      const cs = clipsRef.current;
-      const mapped = sourceTimeToTimelineTime(cs, video.currentTime, ownerClipIdRef.current);
+    const syncTime = () => {
+      const mapped = sourceTimeToTimelineTime(clipsRef.current, video.currentTime, ownerClipIdRef.current);
       if (mapped != null) setCurrentTime(mapped);
+    };
+    // Playing across a clip boundary: jump the real video to the next clip's
+    // source start (or pause, on the last clip) the instant we reach the
+    // current clip's sourceEnd — otherwise playback would just keep running
+    // past the cut into footage the timeline doesn't include.
+    const crossCut = () => {
+      const cs = clipsRef.current;
+      if (video.paused || video.seeking || cs.length === 0) return;
+      const owner = cs.find((c) => c.id === ownerClipIdRef.current)
+        ?? cs.find((c) => video.currentTime >= c.sourceStart && video.currentTime < c.sourceEnd);
+      if (!owner || video.currentTime < owner.sourceEnd - 0.03) return;
+      const next = cs[cs.findIndex((c) => c.id === owner.id) + 1];
+      if (!next) { video.pause(); return; }
+      ownerClipIdRef.current = next.id;
+      // Uncut footage simply plays on; only a real jump needs a seek.
+      if (Math.abs(next.sourceStart - owner.sourceEnd) > 0.001) video.currentTime = next.sourceStart;
+    };
+    const onTime = () => {
+      syncTime();
       setCropDirty(false);
       if (!zoomRecRef.current && !zoomHoldRef.current) setZoomDirty(false);
-
-      // Playing across a clip boundary: jump the real video to the next
-      // clip's source start (or pause, on the last clip) the instant we cross
-      // the current clip's sourceEnd — otherwise playback would just keep
-      // running past the cut into footage the timeline doesn't include.
-      if (!video.paused && cs.length > 0) {
-        const idx = cs.findIndex((c) => c.id === ownerClipIdRef.current);
-        const owner = idx >= 0 ? cs[idx]
-          : cs.find((c) => video.currentTime >= c.sourceStart && video.currentTime < c.sourceEnd);
-        if (owner && video.currentTime >= owner.sourceEnd - 0.03) {
-          const next = cs[cs.findIndex((c) => c.id === owner.id) + 1];
-          if (next) { ownerClipIdRef.current = next.id; video.currentTime = next.sourceStart; }
-          else video.pause();
-        }
-      }
+      crossCut();
     };
+    // `timeupdate` only fires ~4×/s: too coarse for word-timed captions and
+    // cuts. While playing, check cuts every frame and move the clock ~20×/s.
+    let playRaf = 0, lastTick = 0;
+    const onFramePlay = (now: number) => {
+      crossCut();
+      if (now - lastTick >= 48) { lastTick = now; syncTime(); }
+      playRaf = requestAnimationFrame(onFramePlay);
+    };
+    const startLoop = () => { cancelAnimationFrame(playRaf); playRaf = requestAnimationFrame(onFramePlay); };
+    const stopLoop = () => { cancelAnimationFrame(playRaf); syncTime(); };
     const onLoaded = () => {
-      setVideoLoaded(true);
+      setVideoLoaded(true); setMediaError("");
+      if (pendingSourceSeek.current != null) { video.currentTime = pendingSourceSeek.current; pendingSourceSeek.current = null; }
       if (video.videoWidth && video.videoHeight) {
         setVideoAspect(video.videoWidth / video.videoHeight);
         setSrcDims({ w: video.videoWidth, h: video.videoHeight });
@@ -372,6 +505,8 @@ function ClipsInner() {
     };
     video.addEventListener("timeupdate", onTime);
     video.addEventListener("loadedmetadata", onLoaded);
+    video.addEventListener("play", startLoop);
+    video.addEventListener("pause", stopLoop);
 
     // Estimate the real frame rate from presented frames (used for timed zoom on
     // the client). requestVideoFrameCallback fires once per displayed frame.
@@ -404,6 +539,9 @@ function ClipsInner() {
     return () => {
       video.removeEventListener("timeupdate", onTime);
       video.removeEventListener("loadedmetadata", onLoaded);
+      video.removeEventListener("play", startLoop);
+      video.removeEventListener("pause", stopLoop);
+      cancelAnimationFrame(playRaf);
       const cancel = (video as VEl & { cancelVideoFrameCallback?: (id: number) => void }).cancelVideoFrameCallback;
       if (cancel && rafId) cancel.call(video, rafId);
     };
@@ -622,7 +760,7 @@ function ClipsInner() {
     const resume = searchParams.get("resume");
     if (resume) {
       const t = setTimeout(() => {
-        const s = loadEditSession<NonNullable<ReturnType<typeof buildEditSession>>>(resume);
+        const s = loadEditSession<EditSessionData>(resume);
         if (s) resumeEditSession(s.data);
         else setFetchError("That editing session has expired — open the video again to keep editing.");
         router.replace("/clips");
@@ -664,7 +802,7 @@ function ClipsInner() {
   // project and keep waiting for it. Skipped when the URL opens something else.
   useEffect(() => {
     if (searchParams.get("resume") || searchParams.get("gen") || searchParams.get("url")) return;
-    const rec = loadPendingRender<NonNullable<ReturnType<typeof buildEditSession>>>();
+    const rec = loadPendingRender<EditSessionData>();
     if (!rec) return;
     const t = setTimeout(() => {
       if (rec.session) resumeEditSession(rec.session);
@@ -719,6 +857,10 @@ function ClipsInner() {
   }, [cropEnabled, blurFill, splitOn]);
 
   function resetEditState() {
+    history.reset(); // undo must never reach into the previous video
+    sourcesRef.current = {}; uploadsRef.current = {}; pendingSourceSeek.current = null;
+    draftIdRef.current = uid(); setDraftSaved(false); setMediaError("");
+    setUploadError(""); setUploading(false); retryFileRef.current = null;
     setClips([]); setCurrentTime(0); ownerClipIdRef.current = undefined;
     setCaption(""); setCaptionX(50); setCaptionY(88); setCaptionSize(1); setTextStyle(DEFAULT_TEXT_STYLE);
     setCropAspect("original"); setCropFill("crop"); setCropX(50); setSplit(defaultSplit());
@@ -795,19 +937,37 @@ function ClipsInner() {
     setLocalVideoUrl(blobUrl);
     setBlobVideoUrl(blobUrl); // keep original blob URL for FFmpeg – never overwrite this
     setTrimEnd(dur);
-    setUploading(true);
+    await uploadSource(file);
+  }
+
+  // Store the opened file on the server. Editing works meanwhile from the blob
+  // URL; saving, AI tools and server exports need the stored copy.
+  async function uploadSource(file: File) {
+    const project = draftIdRef.current;
+    const stillOpen = () => draftIdRef.current === project; // another video may have been opened meanwhile
+    setUploadError(""); setUploading(true);
     try {
-      setLocalVideoUrl(await uploadFile(file, "upload")); // server URL for compose/server-side ops only
-    } catch { /* keep blob URL */ }
-    setUploading(false);
+      const url = await uploadFile(file, "upload"); // server URL for compose/server-side ops only
+      if (stillOpen()) setLocalVideoUrl(url);
+    } catch (e) {
+      if (stillOpen()) { retryFileRef.current = file; setUploadError(e instanceof Error ? e.message : "Upload failed"); }
+    }
+    if (stillOpen()) setUploading(false);
   }
 
   async function handleMusicFile(file: File) {
     if (!file.type.startsWith("audio/")) return;
-    setMusicFileName(file.name); setMusicServerUrl(""); setMusicLocalUrl(URL.createObjectURL(file)); setMusicUploading(true);
+    const localUrl = URL.createObjectURL(file);
+    uploadsRef.current[localUrl] = "";
+    setMusicFileName(file.name); setMusicServerUrl(""); setMusicLocalUrl(localUrl); setMusicUploading(true);
     try {
-      setMusicServerUrl(await uploadFile(file, "upload"));
-    } catch { setMusicFileName(""); }
+      const url = await uploadFile(file, "upload");
+      uploadsRef.current[localUrl] = url;
+      if (musicLocalRef.current === localUrl) setMusicServerUrl(url); // not removed or replaced meanwhile
+    } catch {
+      delete uploadsRef.current[localUrl];
+      if (musicLocalRef.current === localUrl) { setMusicFileName(""); setMusicLocalUrl(""); }
+    }
     setMusicUploading(false);
   }
 
@@ -826,6 +986,7 @@ function ClipsInner() {
   async function handleAssetFile(file: File, type: "sound" | "image" | "video", at = 0) {
     const localUrl = URL.createObjectURL(file);
     const id = uid();
+    uploadsRef.current[localUrl] = "";
     setAssets((prev) => [...prev, {
       id, type, name: file.name, localUrl, serverUrl: "", uploading: true,
       timestamp: at, duration: 3, volume: 80, x: 5, y: 5, scale: type === "video" ? 35 : 25,
@@ -842,18 +1003,17 @@ function ClipsInner() {
     }
     try {
       const url = await uploadFile(file, "upload");
+      uploadsRef.current[localUrl] = url;
       setAssets((prev) => prev.map((a) => a.id === id ? { ...a, serverUrl: url, uploading: false } : a));
     } catch {
+      delete uploadsRef.current[localUrl];
       setAssets((prev) => prev.filter((a) => a.id !== id));
     }
   }
 
   function removeAsset(id: string) {
-    setAssets((prev) => {
-      const a = prev.find((x) => x.id === id);
-      if (a?.localUrl.startsWith("blob:")) URL.revokeObjectURL(a.localUrl);
-      return prev.filter((x) => x.id !== id);
-    });
+    // Its blob URL stays alive: undo can bring the item back.
+    setAssets((prev) => prev.filter((x) => x.id !== id));
   }
 
   function updateAsset(id: string, patch: Partial<AssetItem>) {
@@ -988,6 +1148,7 @@ function ClipsInner() {
     setClip((prev) => prev ? { ...prev, videoUrl: data.url, duration: newDur } : prev);
     setLocalVideoUrl(data.url);
     setBlobVideoUrl(data.url);
+    setSourceKey(uid());
     // Reset edits that were keyed to the old (looser) timeline. `data.url` is a
     // brand-new file, so the old `clips` offsets are meaningless — seek the raw
     // video directly to 0 rather than through seekTo() (which would resolve
@@ -1006,7 +1167,8 @@ function ClipsInner() {
   async function runAutoTighten() {
     if (!clip || tightenLoading) return;
     const src = tightenableSrc();
-    if (!src) { setTightenMsg("Still saving the clip — try again in a moment."); return; }
+    if (!src) { setTightenMsg(uploadError ? "Your video hasn't been uploaded yet — see the notice at the top." : "Still saving the clip — try again in a moment."); return; }
+    history.commit();
     setTightenLoading(true); setTightenMsg("");
     try {
       const r = await tightenClip(src, trimStart, trimEnd > trimStart ? trimEnd : (clip.duration || trimStart));
@@ -1023,7 +1185,16 @@ function ClipsInner() {
   function togglePlay() {
     const v = videoRef.current;
     if (!v) return;
-    if (v.paused) v.play().catch(() => {}); else v.pause();
+    if (!v.paused) { v.pause(); return; }
+    // At the end, play starts over instead of stopping again immediately.
+    const cs = clipsRef.current;
+    const at = sourceTimeToTimelineTime(cs, v.currentTime, ownerClipIdRef.current);
+    if (cs.length > 0 && (at == null || at >= totalDuration(cs) - 0.08)) {
+      ownerClipIdRef.current = cs[0].id;
+      v.currentTime = cs[0].sourceStart;
+      setCurrentTime(0);
+    }
+    v.play().catch(() => {});
   }
 
   // Frame-accurate nudge (pauses first so the step is visible).
@@ -1052,22 +1223,22 @@ function ClipsInner() {
   // continuous drag, so its snapshot is pushed once at drag-start instead
   // (handleTrimDragStart, wired to ClipTimeline's onTrimDragStart).
   function handleSplit() {
-    history.push(captureEditState());
+    history.commit();
     setClips((prev) => splitClipAtTimelineTime(prev, currentTime));
   }
   function handleDeleteClip(clipId: string) {
-    history.push(captureEditState());
+    history.commit();
     setClips((prev) => (prev.length > 1 ? deleteClipAt(prev, clipId) : prev));
   }
   function handleReorderClip(fromIndex: number, toIndex: number) {
-    history.push(captureEditState());
+    history.commit();
     setClips((prev) => reorderClips(prev, fromIndex, toIndex));
   }
   // Ripple-trim the segment under the playhead so it starts/ends right there.
   function handleTrimToPlayhead(edge: "start" | "end") {
     const hit = timelineTimeToSourceTime(clips, currentTime);
     if (!hit) return;
-    history.push(captureEditState());
+    history.commit();
     const next = trimClipEdge(clips, hit.clip.id, edge, hit.sourceTime, clip?.duration ?? hit.sourceTime);
     setClips(next);
     // After trimming the start, park the playhead on the segment's new first frame.
@@ -1088,7 +1259,7 @@ function ClipsInner() {
     setClips((prev) => trimClipEdge(prev, clipId, edge, newSourceTime, clip?.duration ?? newSourceTime));
   }
   function handleTrimDragStart() {
-    history.push(captureEditState());
+    history.commit();
   }
 
   // Crop position at a given time, from the keyframe track (interpolated or stepped).
@@ -1372,20 +1543,20 @@ function ClipsInner() {
     setSubtitles((prev) => prev.map((s) => (s.id === id ? { ...s, text } : s)));
   }
   function removeSubtitle(id: string) {
-    history.push(captureEditState());
+    history.commit();
     setSubtitles((prev) => prev.filter((s) => s.id !== id));
   }
   // Pushed once when a subtitle text/timing field gains focus — one undo step
   // per editing session, not per keystroke (mirrors the trim-edge drag-start
   // debounce: capture before the gesture begins, not on every change).
   function beginSubtitleEdit() {
-    history.push(captureEditState());
+    history.commit();
   }
   // New blank subtitle at the playhead's SOURCE time (subtitles are stored
   // source-relative; the playhead is timeline time).
   function addSubtitle() {
     const src = timelineTimeToSourceTime(clips, currentTime)?.sourceTime ?? 0;
-    history.push(captureEditState());
+    history.commit();
     setSubtitles((prev) => [...prev, { id: uid(), start: src, end: src + 1.5, text: "" }].sort((a, b) => a.start - b.start));
   }
   function retimeSubtitle(id: string, start: number, end: number) {
@@ -1418,7 +1589,7 @@ function ClipsInner() {
     }
     if (!firstText || !secondText) return;
 
-    history.push(captureEditState());
+    history.commit();
     setSubtitles((prev) => {
       const idx = prev.findIndex((x) => x.id === id);
       if (idx === -1) return prev;
@@ -1435,7 +1606,7 @@ function ClipsInner() {
     const a = subtitles.find((x) => x.id === firstId);
     const b = subtitles.find((x) => x.id === secondId);
     if (!a || !b) return;
-    history.push(captureEditState());
+    history.commit();
     setSubtitles((prev) => {
       const merged: Subtitle = {
         id: uid(), start: Math.min(a.start, b.start), end: Math.max(a.end, b.end),
@@ -1512,7 +1683,7 @@ function ClipsInner() {
 
   // Snapshot of every editable field — pushed to the undo stack before any
   // edit (AI-driven or manual structural/subtitle op) applies.
-  function captureEditState() {
+  function captureEditState(): EditState {
     return {
       clips, caption, captionX, captionY, captionSize, textStyle,
       cropAspect, cropFill, cropX, cropKeys, cropSmooth, zoom, zoomKeys, zoomSmooth, zoomX, zoomY, split,
@@ -1523,15 +1694,46 @@ function ClipsInner() {
     };
   }
 
-  function restoreEditState(s: ReturnType<typeof captureEditState>) {
+  // Undo covers the edit plus the media laid over it and the source version.
+  function captureHistory() {
+    return {
+      ...captureEditState(), sourceKey, assets,
+      musicFileName, musicLocalUrl, musicServerUrl, musicVolume, musicDuration,
+    };
+  }
+
+  function restoreHistory(s: ReturnType<typeof captureHistory>) {
+    const src = s.sourceKey !== sourceKey ? sourcesRef.current[s.sourceKey] : undefined;
+    if (src) {
+      setSourceKey(s.sourceKey);
+      setClip({ ...src.clip, title: clip?.title ?? src.clip.title });
+      setLocalVideoUrl(src.localVideoUrl); setBlobVideoUrl(src.blobVideoUrl);
+      setVideoLoaded(false);
+    }
+    restoreEditState(s, currentTime);
+    if (src) pendingSourceSeek.current = timelineTimeToSourceTime(s.clips, Math.min(currentTime, totalDuration(s.clips)))?.sourceTime ?? 0;
+    // Uploads may have finished or failed since the snapshot.
+    const uploaded = (local: string, server: string) => server || uploadsRef.current[local];
+    setAssets(s.assets
+      .map((a) => ({ ...a, serverUrl: uploaded(a.localUrl, a.serverUrl) ?? "", uploading: uploaded(a.localUrl, a.serverUrl) === "" }))
+      .filter((a) => a.serverUrl || a.uploading));
+    const music = uploaded(s.musicLocalUrl, s.musicServerUrl);
+    const keepMusic = music !== undefined && !!(s.musicLocalUrl || s.musicServerUrl);
+    setMusicFileName(keepMusic ? s.musicFileName : ""); setMusicLocalUrl(keepMusic ? s.musicLocalUrl : "");
+    setMusicServerUrl(keepMusic ? music : ""); setMusicUploading(keepMusic && music === "");
+    setMusicVolume(s.musicVolume); setMusicDuration(s.musicDuration);
+  }
+
+  function restoreEditState(s: EditState, at = 0) {
     setClips(s.clips);
-    // Seek the real video directly to the restored timeline's first clip —
-    // seekTo() would resolve against the stale pre-restore clips still bound
-    // in this closure.
-    const first = s.clips[0];
-    if (videoRef.current) videoRef.current.currentTime = first?.sourceStart ?? 0;
-    ownerClipIdRef.current = first?.id;
-    setCurrentTime(0);
+    // Seek the real video directly against the restored timeline — seekTo()
+    // would resolve against the stale pre-restore clips still bound in this
+    // closure. Undo keeps the playhead where it was, so the change is visible.
+    const t = Math.min(at, totalDuration(s.clips));
+    const hit = timelineTimeToSourceTime(s.clips, t);
+    if (videoRef.current) videoRef.current.currentTime = hit?.sourceTime ?? s.clips[0]?.sourceStart ?? 0;
+    ownerClipIdRef.current = hit?.clip.id ?? s.clips[0]?.id;
+    setCurrentTime(hit ? t : 0);
     setCaption(s.caption); setCaptionX(s.captionX); setCaptionY(s.captionY); setCaptionSize(s.captionSize);
     setTextStyle(s.textStyle);
     setCropAspect(s.cropAspect); setCropFill(s.cropFill); setCropX(s.cropX); setSplit(s.split);
@@ -1555,7 +1757,7 @@ function ClipsInner() {
   // media is referenced (blob: URLs die with the page), so if the source never
   // reached the server there's nothing restorable and Compose falls back to
   // opening the exported video instead.
-  function buildEditSession() {
+  function buildEditSession(): EditSessionData | null {
     if (!clip || !localVideoUrl || localVideoUrl.startsWith("blob:")) return null;
     return {
       clip: { ...clip, videoUrl: localVideoUrl },
@@ -1577,12 +1779,13 @@ function ClipsInner() {
     router.push(`/compose?${params}`);
   }
 
-  function resumeEditSession(data: NonNullable<ReturnType<typeof buildEditSession>>) {
+  function resumeEditSession(data: EditSessionData) {
     setFetchError(""); setUrl("");
     resetEditState();
     setClip(data.clip);
     setLocalVideoUrl(data.localVideoUrl);
     restoreEditState(data.edit);
+    setSourceKey(uid());
     if (data.music) {
       setMusicFileName(data.music.fileName); setMusicServerUrl(data.music.serverUrl);
       setMusicVolume(data.music.volume); setMusicDuration(data.music.duration);
@@ -1590,22 +1793,26 @@ function ClipsInner() {
     setAssets(data.assets);
   }
 
-  function undo() {
-    const s = history.undo(captureEditState());
+  function afterHistoryMove(s: ReturnType<typeof captureHistory> | null, msg: string) {
     if (!s) return;
-    restoreEditState(s);
+    restoreHistory(s);
     setAiChanges([]); setAiNotes([]);
-    setAiStatus({ ok: true, msg: "Undone" });
+    setAiStatus({ ok: true, msg });
     setTimeout(() => setAiStatus(null), 2000);
   }
+  function undo() { afterHistoryMove(history.undo(), "Undone"); }
+  function redo() { afterHistoryMove(history.redo(), "Redone"); }
+  // Reverts the last AI edit whole, including subtitles or emoji it added later.
+  function undoAi() { afterHistoryMove(history.undoTo(aiDepthRef.current), "AI edit undone"); }
 
-  function redo() {
-    const s = history.redo(captureEditState());
-    if (!s) return;
-    restoreEditState(s);
-    setAiChanges([]);
-    setAiStatus({ ok: true, msg: "Redone" });
-    setTimeout(() => setAiStatus(null), 2000);
+  function openDraft(d: EditDraft<EditSessionData>) {
+    resumeEditSession(d.data);
+    draftIdRef.current = d.id; // keep saving into the same project
+  }
+  function removeDraft(id: string) {
+    if (userId == null) return;
+    deleteDraft(userId, id);
+    setDrafts((prev) => prev.filter((d) => d.id !== id));
   }
 
   // Human-readable list of what an edit object changes vs the current state.
@@ -1693,7 +1900,7 @@ function ClipsInner() {
   // "what changed" list, and trigger subtitle transcription if requested.
   // Shared by the natural-language assistant and one-click Auto-edit.
   function applyAiResult(e: Record<string, unknown>, okMsg: string, srcOverride?: string) {
-    history.push(captureEditState()); // snapshot BEFORE applying
+    history.commit(); // anything pending stays its own step
     const changes = diffEdits(e);
 
     // e.trimStart is SOURCE-absolute (the AI schema's documented convention),
@@ -1930,6 +2137,7 @@ function ClipsInner() {
   // analysis, trim and any subtitles all line up with the final timeline.
   async function runAutoEdit() {
     if (!clip || autoLoading || aiLoading) return;
+    history.commit(); aiDepthRef.current = history.depth();
     setAutoLoading(true); setAiStatus(null); setAiChanges([]); setAiNotes([]);
     const tightenSrc = autoEditTighten ? tightenableSrc() : "";
     const steps = [
@@ -2001,7 +2209,7 @@ function ClipsInner() {
   // trim or timing. Undoable like any AI edit.
   function applyStyleLook(opt: StyleOption) {
     const look = styleLook(opt.style);
-    history.push(captureEditState());
+    history.commit(); aiDepthRef.current = history.depth();
     setCropAspect(look.cropAspect as AspectKey); setCropFill(look.cropFill);
     setTextStyle({ font: look.textStyle.font, template: look.textStyle.template, color: look.textStyle.color });
     setSubtitleStyle(look.subtitleStyle); setSubtitleHighlight(look.subtitleHighlight);
@@ -2142,7 +2350,7 @@ function ClipsInner() {
       const data = await res.json();
       if (!res.ok) throw new Error(data.error ?? "Auto-reframe failed");
 
-      history.push(captureEditState());
+      history.commit(); aiDepthRef.current = history.depth();
       const keys = (data.cropKeys as Array<{ time: number; x: number }>).map((k) => ({ id: uid(), time: k.time, x: k.x }));
       setCropAspect(data.cropAspect as AspectKey);
       setCropFill("crop");
@@ -2163,6 +2371,7 @@ function ClipsInner() {
 
   async function runAiEdit() {
     if (!clip || !aiPrompt.trim() || aiLoading) return;
+    history.commit(); aiDepthRef.current = history.depth();
     setAiLoading(true); setAiStatus(null); setAiChanges([]); setAiNotes([]);
     const promptText = aiPrompt.trim();
     try {
@@ -2533,7 +2742,7 @@ function ClipsInner() {
     const safeName = clip.title.replace(/[^a-zA-Z0-9]/g, "-").slice(0, 50) || "clip";
     setProcessing(true); setProcessError(""); setProcessPhase("rendering"); setProcessProgress(0);
     setRenderStartedAt(Date.now()); setClockNow(Date.now());
-    let rec: PendingRender<NonNullable<ReturnType<typeof buildEditSession>>>;
+    let rec: PendingRender<EditSessionData>;
     try {
       // Rendering runs as a background job; the browser polls for the result
       // instead of holding one request open for minutes.
@@ -2628,7 +2837,7 @@ function ClipsInner() {
   // Show progress for a background render, then download it or move on to
   // Compose. Uses the snapshot saved when the export started, so it also
   // works for a render resumed after leaving the page.
-  async function trackRenderJob(rec: PendingRender<NonNullable<ReturnType<typeof buildEditSession>>>) {
+  async function trackRenderJob(rec: PendingRender<EditSessionData>) {
     setProcessing(true); setProcessError(""); setProcessMode(rec.mode); setSaveDone(false);
     setProcessPhase("rendering"); setProcessProgress(0);
     setRenderStartedAt(rec.startedAt); setClockNow(Date.now());
@@ -2716,7 +2925,8 @@ function ClipsInner() {
     // Desktop with a clip open: lock the editor to the viewport so a tall
     // inspector scrolls inside its own panel instead of stretching the row
     // (and with it the preview stage).
-    <div className={cn("flex flex-col bg-d0a text-white min-h-full", clip && "lg:h-dvh lg:min-h-0 lg:overflow-hidden")}>
+    <div data-fill-viewport={clip ? "" : undefined}
+      className={cn("flex flex-col bg-d0a text-white min-h-full", clip && "lg:flex-1 lg:min-h-0 lg:overflow-hidden")}>
 
       {/* Hidden inputs */}
       <input ref={fileInputRef}   type="file" accept="video/*" className="hidden"
@@ -2818,6 +3028,13 @@ function ClipsInner() {
           </div>
         )}
 
+        {clip && edited && (
+          <span className="hidden md:flex items-center gap-1 text-[11px] text-white/40 flex-shrink-0"
+            title={draftSaved ? "Saved in this browser for 7 days" : "Your edits are saved once the video has finished uploading"}>
+            {draftSaved ? <><Check size={12} className="text-green-400/80" /> Saved</> : (saving || uploading) ? "Saves after upload" : null}
+          </span>
+        )}
+
         {/* Export — always reachable on desktop (phones get the sticky bar below) */}
         {clip && (
           <button type="button" onClick={() => processClip("schedule")} disabled={processing}
@@ -2829,6 +3046,19 @@ function ClipsInner() {
           </button>
         )}
       </div>
+
+      {clip && uploadError && (
+        <div role="alert" className="flex flex-wrap items-center gap-x-3 gap-y-2 px-4 py-2.5 border-b border-red-500/25 bg-red-500/[0.09] flex-shrink-0">
+          <AlertCircle size={15} className="text-red-300 flex-shrink-0" />
+          <p className="flex-1 min-w-[220px] text-[13px] leading-snug text-red-200">
+            Your video isn&apos;t uploaded, so edits won&apos;t be saved yet. {uploadError}
+          </p>
+          <button type="button" onClick={() => { if (retryFileRef.current) void uploadSource(retryFileRef.current); }}
+            className="h-8 px-3 rounded-lg text-[12px] font-semibold text-white bg-white/[0.1] hover:bg-white/[0.16] transition-colors">
+            Retry upload
+          </button>
+        </div>
+      )}
 
       <ShortcutsModal open={shortcutsOpen} onClose={() => setShortcutsOpen(false)} />
 
@@ -2890,6 +3120,9 @@ function ClipsInner() {
                       transformOrigin: `${previewFocus.x}% ${previewFocus.y}%`,
                       filter: previewFilter,
                     }}
+                    onError={() => setMediaError(srcUrl.startsWith("blob:")
+                      ? "This browser can't play this file. Try an MP4 (H.264) version."
+                      : "This video couldn't be opened. It may have expired — import it again to keep editing.")}
                     onEnded={() => setPlaying(false)}
                     onPause={() => setPlaying(false)}
                     onPlay={() => setPlaying(true)}
@@ -2947,6 +3180,14 @@ function ClipsInner() {
                   <div className="absolute inset-0 z-10 bg-black pointer-events-none" style={{ opacity: fadeOpacity }} />
                 )}
 
+                {/* Centre guides while dragging text */}
+                {(draggingCaption || draggingSubtitle) && snapGuides.x && (
+                  <div className="absolute inset-y-0 left-1/2 w-px -translate-x-1/2 z-[19] bg-violet-400 pointer-events-none" />
+                )}
+                {(draggingCaption || draggingSubtitle) && snapGuides.y && (
+                  <div className="absolute inset-x-0 top-1/2 h-px -translate-y-1/2 z-[19] bg-violet-400 pointer-events-none" />
+                )}
+
                 {/* Caption preview — drag to position anywhere in the frame */}
                 {captionVisible && (
                   <div
@@ -2957,11 +3198,7 @@ function ClipsInner() {
                     }}
                     onPointerMove={(e) => {
                       if (!draggingCaption) return;
-                      const stage = (e.currentTarget as HTMLElement).parentElement;
-                      if (!stage) return;
-                      const r = stage.getBoundingClientRect();
-                      setCaptionX(Math.max(5, Math.min(95, ((e.clientX - r.left) / r.width) * 100)));
-                      setCaptionY(Math.max(5, Math.min(95, ((e.clientY - r.top) / r.height) * 100)));
+                      dragTextTo(e, setCaptionX, setCaptionY);
                     }}
                     onPointerUp={(e) => {
                       setDraggingCaption(false);
@@ -2991,11 +3228,7 @@ function ClipsInner() {
                     }}
                     onPointerMove={(e) => {
                       if (!draggingSubtitle) return;
-                      const stage = (e.currentTarget as HTMLElement).parentElement;
-                      if (!stage) return;
-                      const r = stage.getBoundingClientRect();
-                      setSubtitleX(Math.max(5, Math.min(95, ((e.clientX - r.left) / r.width) * 100)));
-                      setSubtitleY(Math.max(5, Math.min(95, ((e.clientY - r.top) / r.height) * 100)));
+                      dragTextTo(e, setSubtitleX, setSubtitleY);
                     }}
                     onPointerUp={(e) => {
                       setDraggingSubtitle(false);
@@ -3184,11 +3417,16 @@ function ClipsInner() {
                           <Zap size={13} className="fill-white" /> See upgrade options
                         </button>
                       </>
+                    ) : mediaError ? (
+                      <>
+                        <AlertCircle size={22} className="text-red-400 flex-shrink-0" />
+                        <p role="alert" className="text-[13px] text-red-300 font-medium leading-relaxed max-w-[300px]">{mediaError}</p>
+                      </>
                     ) : saveError ? (
                       <>
                         <AlertCircle size={22} className="text-red-400 flex-shrink-0" />
                         <p className="text-[12px] text-red-400/80 font-medium leading-relaxed max-w-[300px]">{saveError}</p>
-                        <p className="text-[11px] text-white/20 max-w-[260px]">Clip info was imported but the video could not be saved for editing. Check the dev server console for details.</p>
+                        <p className="text-[11px] text-white/20 max-w-[260px]">The clip was found, but its video could not be saved for editing. Try importing it again.</p>
                       </>
                     ) : (
                       <>
@@ -3576,7 +3814,7 @@ function ClipsInner() {
                     ))}
                   </div>
                   {history.canUndo && (
-                    <button type="button" onClick={undo}
+                    <button type="button" onClick={undoAi}
                       className="flex-shrink-0 flex items-center gap-1 text-[11px] text-zinc-400 hover:text-white
                         bg-white/[0.04] hover:bg-white/[0.09] border border-white/[0.08] px-2 py-1 rounded-md transition-colors">
                       <RotateCcw size={11} /> Undo
@@ -4955,7 +5193,8 @@ function ClipsInner() {
 
       ) : (
         /* ── Empty state ──────────────────────────────────────────────────────── */
-        <EmptyState fetching={fetching} onFile={handleLocalFile} onBrowse={() => fileInputRef.current?.click()} />
+        <EmptyState fetching={fetching} onFile={handleLocalFile} onBrowse={() => fileInputRef.current?.click()}
+          drafts={drafts} onOpenDraft={openDraft} onDeleteDraft={removeDraft} />
       )}
 
     </div>
