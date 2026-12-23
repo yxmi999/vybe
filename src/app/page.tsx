@@ -492,6 +492,14 @@ export default function LandingPage() {
             <a href={`mailto:${LEGAL.contactEmail}`} className="hover:text-white/70 transition-colors">Contact</a>
           </div>
         </div>
+        {/* Attribution required by the gameplay footage's license (public/landing/CREDITS.md) */}
+        <p className="mt-6 px-5 text-center text-[11px] text-white/25">
+          Demo gameplay:{" "}
+          <a href="https://commons.wikimedia.org/wiki/File:Red_Eclipse_1,5_Gameplay_1.webm" target="_blank" rel="noopener noreferrer" className="underline hover:text-white/60">Red Eclipse 1.5 Gameplay</a>
+          {" "}by Premitre,{" "}
+          <a href="https://creativecommons.org/licenses/by/3.0/" target="_blank" rel="noopener noreferrer" className="underline hover:text-white/60">CC BY 3.0</a>
+          , trimmed and cropped. Streams and chats shown are simulated.
+        </p>
       </footer>
     </div>
   );
