@@ -124,6 +124,20 @@ export function normalizeMetricGoals(raw: unknown, allowCampaignOnly: boolean): 
   return goals;
 }
 
+/**
+ * A number as people type it: "12K", "1.5M", "10,000", "2,5", "5%", "$3".
+ * Empty is 0 (not set); anything unreadable is null, so it can be pointed out
+ * instead of silently clearing what was there.
+ */
+export function parseAmount(s?: string): number | null {
+  const t = (s ?? "").replace(/[\s%$€£]/g, "");
+  if (!t) return 0;
+  // "10,000" is ten thousand; "2,5" is two and a half.
+  const plain = /^\d{1,3}(,\d{3})+(\.\d+)?[km]?$/i.test(t) ? t.replace(/,/g, "") : t.replace(",", ".");
+  const m = plain.match(/^(\d*\.?\d+)([km]?)$/i);
+  return m ? Number(m[1]) * ({ k: 1e3, m: 1e6 }[m[2].toLowerCase()] ?? 1) : null;
+}
+
 /** Parse a campaign's stored goals JSON. */
 export function parseCampaignGoals(raw: string | null | undefined): PlatformGoals {
   if (!raw) return {};

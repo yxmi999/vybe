@@ -5,10 +5,10 @@ import { eq, and } from "drizzle-orm";
 import { getServerSession } from "@/lib/auth";
 import * as youtube from "@/lib/platforms/youtube";
 import * as instagram from "@/lib/platforms/instagram";
-import { getFreshInstagramToken, instagramErrorMessage, isInstagramRevoked } from "@/lib/instagram-account";
-import { getTiktokAccount, tiktokErrorMessage } from "@/lib/tiktok-account";
+import { getFreshInstagramToken, isInstagramRevoked } from "@/lib/instagram-account";
+import { getTiktokAccount } from "@/lib/tiktok-account";
+import { metricsError } from "@/lib/post-metrics";
 import { getFreshTwitterToken, getFreshYoutubeToken, markConnectionDead } from "@/lib/account-tokens";
-import axios from "axios";
 import * as twitter from "@/lib/platforms/twitter";
 import * as tiktok from "@/lib/platforms/tiktok";
 
@@ -58,20 +58,6 @@ export async function GET() {
 // POST — refresh stats from every platform API, store, return results
 export const maxDuration = 60;
 
-/** A sentence for the user; the raw error goes to the log. */
-function statsError(account: typeof accounts.$inferSelect, err: unknown): string {
-  if (account.platform === "instagram") return instagramErrorMessage(err);
-  if (account.platform === "tiktok") return tiktokErrorMessage(err);
-  if (axios.isAxiosError(err)) {
-    const status = err.response?.status;
-    if (/quota/i.test(JSON.stringify(err.response?.data ?? ""))) return "YouTube's daily limit is used up. Numbers update again tomorrow.";
-    if (status === 401 || status === 403) return "The platform refused access. Try reconnecting this account.";
-    if (status === 402 || status === 429) return "The platform isn't giving out numbers right now. Try again later.";
-    return "Couldn't reach the platform. Try again in a moment.";
-  }
-  return err instanceof Error ? err.message : String(err);
-}
-
 export async function POST() {
   const session = await getServerSession();
   if (!session) return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
@@ -111,7 +97,7 @@ export async function POST() {
       errors.push({
         accountId: account.id,
         platform: account.platform,
-        error: statsError(account, err),
+        error: metricsError(account.platform, err),
       });
     }
   }));

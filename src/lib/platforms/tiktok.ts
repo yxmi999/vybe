@@ -206,27 +206,34 @@ export type PublishStatus = {
   publicaly_available_post_id?: (string | number)[];
 };
 
-export function fetchPublishStatus(accessToken: string, publishId: string) {
-  return call<PublishStatus>(() =>
-    axios.post(`${BASE}/post/publish/status/fetch/`, { publish_id: publishId }, json(accessToken)));
+/** TikTok ids are 64-bit numbers, which JSON.parse rounds to a different id. Keep them as text. */
+export function parseBigIds(body: unknown): unknown {
+  if (typeof body !== "string") return body;
+  try { return JSON.parse(body.replace(/([[,:]\s*)(\d{16,})(?=\s*[\],}])/g, '$1"$2"')); } catch { return body; }
 }
 
+export function fetchPublishStatus(accessToken: string, publishId: string) {
+  return call<PublishStatus>(() =>
+    axios.post(`${BASE}/post/publish/status/fetch/`, { publish_id: publishId }, { ...json(accessToken), transformResponse: parseBigIds }));
+}
+
+type VideoCounts = { id: string | number; like_count?: number; comment_count?: number; share_count?: number; view_count?: number };
+
+/**
+ * Numbers for up to 20 videos; removed ones are left out. Must be video/query:
+ * video/list ignores the ids and answers with the newest videos instead.
+ */
 export async function getVideoMetrics(accessToken: string, videoIds: string[]) {
-  const res = await axios.post(
-    `${BASE}/video/list/`,
+  const data = await call<{ videos?: VideoCounts[] }>(() => axios.post(
+    `${BASE}/video/query/`,
     { filters: { video_ids: videoIds } },
-    {
-      params: { fields: "id,like_count,comment_count,share_count,view_count" },
-      headers: { Authorization: `Bearer ${accessToken}`, "Content-Type": "application/json" },
-    }
-  );
-  const video = res.data.data.videos?.[0];
-  if (!video) return { likes: 0, comments: 0, shares: 0, reach: 0, impressions: 0 };
-  return {
-    likes: video.like_count ?? 0,
-    comments: video.comment_count ?? 0,
-    shares: video.share_count ?? 0,
-    reach: video.view_count ?? 0,
-    impressions: video.view_count ?? 0,
-  };
+    { ...json(accessToken), params: { fields: "id,like_count,comment_count,share_count,view_count" }, transformResponse: parseBigIds },
+  ));
+  return new Map((data?.videos ?? []).map((v) => [String(v.id), {
+    likes: v.like_count ?? 0,
+    comments: v.comment_count ?? 0,
+    shares: v.share_count ?? 0,
+    reach: v.view_count ?? 0,
+    impressions: v.view_count ?? 0,
+  }]));
 }

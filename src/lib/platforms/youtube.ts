@@ -237,17 +237,17 @@ export async function replyToComment(accessToken: string, parentId: string, text
   return res.data.id as string;
 }
 
-export async function getVideoMetrics(accessToken: string, videoId: string) {
-  const res = await axios.get(`${YT_BASE}/videos`, {
-    params: { part: "statistics", id: videoId },
+/** Numbers for up to 50 videos. Videos YouTube no longer has are left out. */
+export async function getVideoMetrics(accessToken: string, videoIds: string[]) {
+  const res = await axios.get<{ items?: { id: string; statistics?: Record<string, string> }[] }>(`${YT_BASE}/videos`, {
+    params: { part: "statistics", id: videoIds.join(","), maxResults: 50 },
     headers: { Authorization: `Bearer ${accessToken}` },
   });
-  const stats = res.data.items?.[0]?.statistics ?? {};
-  return {
-    likes: parseInt(stats.likeCount ?? "0"),
-    comments: parseInt(stats.commentCount ?? "0"),
-    shares: 0,
-    reach: parseInt(stats.viewCount ?? "0"),
-    impressions: parseInt(stats.viewCount ?? "0"),
-  };
+  return new Map((res.data.items ?? []).map(({ id, statistics: s = {} }) => [id, {
+    likes: Number(s.likeCount ?? 0),
+    comments: Number(s.commentCount ?? 0),
+    shares: 0, // not available from YouTube
+    reach: Number(s.viewCount ?? 0),
+    impressions: Number(s.viewCount ?? 0),
+  }]));
 }
