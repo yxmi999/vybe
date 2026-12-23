@@ -97,7 +97,7 @@ export async function POST(req: NextRequest) {
   const from = new Date(Math.max(Date.now(), startOfDay.getTime()));
   const slots = slotsForClips(from, want, postTimes.length ? postTimes : ["12:00"], tz);
 
-  const made: { url: string; scheduledAt: string; title: string; notes?: string[] }[] = [];
+  const made: { moment: number; url: string; scheduledAt: string; title: string; notes?: string[] }[] = [];
   const failures: string[] = [];
 
   const src = { platform, vodRef }; // narrowed above; closures don't keep narrowing
@@ -162,7 +162,7 @@ export async function POST(req: NextRequest) {
         scheduledAt: slots[i],
         status,
       });
-      made.push({ url, scheduledAt: slots[i], title, notes });
+      made.push({ moment: m.t, url, scheduledAt: slots[i], title, notes });
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       console.error(`[schedule-vod] moment ${i} (@${m.t}s) failed:`, msg);
