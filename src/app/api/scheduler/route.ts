@@ -28,7 +28,7 @@ async function handle(scope: { userId?: number } = {}) {
   // token, reply limit) are reported on each rule, not as cron failures.
   if (Date.now() - started < SOFT_BUDGET_MS) {
     try {
-      const r = await runAutoResponder(scope);
+      const r = await runAutoResponder({ ...scope, deadline: started + SOFT_BUDGET_MS });
       out.autoResponder = { checked: r.checked, replied: r.replied, failed: r.failed, skipped: r.skipped, notes: r.errors.length };
     } catch (err) {
       console.error("[scheduler] runAutoResponder error:", err);

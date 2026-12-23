@@ -1,587 +1,305 @@
 "use client";
-import React, { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import Link from "next/link";
-import { safeFetch } from "@/lib/utils";
+import { AlertCircle, Check, CornerDownRight, ExternalLink, Loader2, MessageSquare, Pencil, Plus, RefreshCw, Trash2, X } from "lucide-react";
+import { BrandIcon } from "@/components/BrandIcon";
 import PageHeader from "@/components/PageHeader";
 import Pagination, { usePagination } from "@/components/Pagination";
-import {
-  Plus, Trash2, Power, Bot, Check, Hash, MessageSquare, Pencil, Send, Activity,
-  Loader2, AlertCircle, X, Clock, Zap, FlaskConical, ShieldCheck, AlertTriangle, CornerDownRight, Info,
-} from "lucide-react";
-import { formatDistanceToNow } from "date-fns";
-import EmojiPicker, { insertEmoji } from "@/components/EmojiPicker";
-import {
-  AUTO_REPLY_PLATFORMS, MAX_REPLIES_PER_RUN, MAX_REPLIES_PER_DAY, MAX_TEMPLATE_LENGTH, POST_WINDOW_DAYS,
-  parseKeywords, splitVariants, joinVariants, renderReply, pickRule, pickVariant, parseDbTime,
-} from "@/lib/auto-reply";
+import { MAX_COMMENT_AGE_HOURS, MAX_REPLIES_PER_DAY, parseDbTime, pickRule, pickVariant, POST_WINDOW_DAYS, renderReply, ruleWords, splitVariants, unusedRules } from "@/lib/auto-reply";
+import { cn, parseJsonResponse, safeFetch } from "@/lib/utils";
+import RuleForm, { BLANK, draftOf, PRESETS, type Draft } from "./RuleForm";
+import { ago, at, inputCls, supported, type Account, type Reply, type Rule } from "./types";
 
-type Account = { id: number; platform: string; username: string; isActive?: boolean };
-type AutoResponse = {
-  id: number;
-  accountId: number;
-  triggerKeyword: string | null;
-  responseTemplate: string;
-  respondToComments: boolean;
-  isActive: boolean;
-  lastCheckedAt: string | null;
-  repliesSent: number | null;
-  lastReplyAt: string | null;
-  lastError: string | null;
-  createdAt: string | null;
-  account?: { username: string; platform: string; isActive?: boolean };
-};
-type LogRow = {
-  id: number; ruleId: number | null; commentAuthor: string | null; commentText: string | null; replyText: string | null;
-  status: "pending" | "sent" | "failed"; error: string | null; createdAt: string | null;
-  platform: string; username: string; postContent: string | null;
-};
+type Message = { ok: boolean; text: string; notes?: string[] };
+const plural = (n: number, one: string, many = `${one}s`) => `${n.toLocaleString()} ${n === 1 ? one : many}`;
+const why = (e: unknown, fallback: string) => (e instanceof Error && e.message && !(e instanceof TypeError) ? e.message : fallback);
 
-const PLATFORM: Record<string, { label: string; bg: string; text: string; border: string; dot: string; leftColor: string }> = {
-  youtube:   { label: "YouTube",   bg: "bg-red-500/10",   text: "text-red-300",  border: "border-red-500/20",   dot: "bg-red-400",  leftColor: "rgba(239,68,68,0.45)" },
-  instagram: { label: "Instagram", bg: "bg-pink-500/10",  text: "text-pink-300", border: "border-pink-500/20",  dot: "bg-pink-400", leftColor: "rgba(236,72,153,0.45)" },
-  twitter:   { label: "X",         bg: "bg-sky-500/10",   text: "text-sky-300",  border: "border-sky-500/20",   dot: "bg-sky-400",  leftColor: "rgba(14,165,233,0.45)" },
-  tiktok:    { label: "TikTok",    bg: "bg-white/[0.06]", text: "text-white/50", border: "border-white/[0.08]", dot: "bg-white/40", leftColor: "rgba(255,255,255,0.12)" },
-};
-const fallbackPlatform = PLATFORM.tiktok;
-const supported = (p: string) => (AUTO_REPLY_PLATFORMS as readonly string[]).includes(p);
-const ago = (s: string | null | undefined) => {
-  const t = parseDbTime(s);
-  return t ? formatDistanceToNow(new Date(t), { addSuffix: true }) : "never";
-};
-
-const inputCls = `w-full bg-white/[0.05] border border-white/[0.07] rounded-lg px-3 py-2 text-sm text-white/80
-  outline-none focus:border-violet-500/50 focus:bg-white/[0.07] transition-colors placeholder:text-white/20`;
-
-function Toggle({ checked, onChange, label }: { checked: boolean; onChange: (v: boolean) => void; label: string }) {
+function Switch({ checked, busy, onChange, label }: { checked: boolean; busy: boolean; onChange: () => void; label: string }) {
   return (
-    <button type="button" role="switch" aria-checked={checked} aria-label={label} onClick={() => onChange(!checked)}
-      className={`relative inline-flex h-5 w-9 flex-shrink-0 items-center rounded-full transition-colors duration-200 ${checked ? "bg-violet-600" : "bg-white/[0.10]"}`}>
-      <span className={`inline-block h-3.5 w-3.5 rounded-full bg-white shadow transition-transform duration-200 ${checked ? "translate-x-[18px]" : "translate-x-0.5"}`} />
+    <button type="button" role="switch" aria-checked={checked} aria-label={label} title={label} onClick={onChange} disabled={busy}
+      className={cn("relative inline-flex h-5 w-9 flex-shrink-0 items-center rounded-full transition-colors disabled:opacity-50", checked ? "bg-violet-600" : "bg-white/[0.15]")}>
+      <span className={cn("inline-block h-3.5 w-3.5 rounded-full bg-[#fff] shadow transition-transform", checked ? "translate-x-[18px]" : "translate-x-[3px]")} />
     </button>
   );
 }
 
-// ── Keyword chips ────────────────────────────────────────────────────────────
-
-function KeywordInput({ value, onChange }: { value: string[]; onChange: (v: string[]) => void }) {
-  const [text, setText] = useState("");
-  function commit(raw: string) {
-    const next = parseKeywords([...value, ...raw.split(",")].join(","));
-    if (next.length !== value.length) onChange(next.slice(0, 20));
-    setText("");
-  }
-  return (
-    <div className={`${inputCls} flex flex-wrap items-center gap-1.5 min-h-[38px] py-1.5`}>
-      {value.map((k) => (
-        <span key={k} className="inline-flex items-center gap-1 text-xs bg-amber-500/10 text-amber-300/90 border border-amber-500/20 pl-2 pr-1 py-0.5 rounded-md">
-          {k}
-          <button type="button" onClick={() => onChange(value.filter((x) => x !== k))} aria-label={`Remove ${k}`} className="p-0.5 rounded hover:bg-amber-500/20">
-            <X size={10} />
-          </button>
-        </span>
-      ))}
-      <input
-        value={text}
-        onChange={(e) => (e.target.value.includes(",") ? commit(e.target.value) : setText(e.target.value))}
-        onKeyDown={(e) => {
-          if (e.key === "Enter") { e.preventDefault(); commit(text); }
-          if (e.key === "Backspace" && !text && value.length) onChange(value.slice(0, -1));
-        }}
-        onBlur={() => text.trim() && commit(text)}
-        placeholder={value.length ? "Add another…" : "price, link, collab… (Enter to add)"}
-        className="flex-1 min-w-[120px] bg-transparent outline-none text-sm placeholder:text-white/20"
-      />
-    </div>
-  );
+function whatItAnswers(raw: string | null) {
+  const { include, exclude } = ruleWords(raw);
+  const list = (w: string[]) => w.map((x) => `“${x}”`).join(", ");
+  return <>{include.length ? <>Comments with {list(include)}</> : "Every comment"}{exclude.length > 0 && <span className="text-white/45">, except with {list(exclude.slice(0, 3))}{exclude.length > 3 && ` and ${exclude.length - 3} more`}</span>}</>;
 }
 
-// ── Rule form (create + edit) ────────────────────────────────────────────────
-
-type Form = { accountId: string; keywords: string[]; variants: string[]; respondToComments: boolean };
-const EMPTY_FORM: Form = { accountId: "", keywords: [], variants: [""], respondToComments: true };
-
-function RuleForm({ accounts, initial, editing, onCancel, onSaved }: {
-  accounts: Account[];
-  initial: Form;
-  editing: AutoResponse | null;
-  onCancel: () => void;
-  onSaved: (row: AutoResponse) => void;
-}) {
-  const [form, setForm] = useState<Form>(initial);
-  const [error, setError] = useState("");
-  const [saving, setSaving] = useState(false);
-  const [focused, setFocused] = useState(0);
-  const refs = useRef<(HTMLTextAreaElement | null)[]>([]);
-
-  const setVariant = (i: number, v: string) => setForm((f) => ({ ...f, variants: f.variants.map((x, j) => (j === i ? v : x)) }));
-  const insertAtCursor = (token: string) => insertEmoji(refs.current[focused] ?? null, form.variants[focused] ?? "", token, (v) => setVariant(focused, v));
-
-  async function save() {
-    setError("");
-    if (!editing && !form.accountId) { setError("Pick an account."); return; }
-    if (!form.variants.some((v) => v.trim())) { setError("Write at least one reply."); return; }
-    setSaving(true);
-    try {
-      const body = {
-        triggerKeyword: form.keywords.join(", "),
-        responseTemplate: joinVariants(form.variants),
-        respondToComments: form.respondToComments,
-      };
-      const res = await fetch("/api/responses", {
-        method: editing ? "PATCH" : "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(editing ? { id: editing.id, ...body } : { ...body, accountId: Number(form.accountId) }),
-      });
-      const row = await res.json();
-      if (!res.ok) throw new Error(row.error ?? "Failed to save");
-      onSaved(editing ? { ...editing, ...row, account: editing.account } : row);
-    } catch (e) {
-      setError(e instanceof Error ? e.message : "Failed to save");
-    }
-    setSaving(false);
-  }
-
-  const sample = form.variants.find((v) => v.trim()) ?? "";
-
+function RuleRow({ rule: r, unused, onToggle, onEdit, onDelete }: { rule: Rule; unused: boolean; onToggle: () => Promise<void>; onEdit: () => void; onDelete: () => Promise<void> }) {
+  const [asking, setAsking] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const run = async (fn: () => Promise<void>) => { setBusy(true); await fn(); setBusy(false); };
+  const variants = splitVariants(r.responseTemplate);
+  const off = r.account.isActive === false;
   return (
-    <div className="mb-6 bg-d12 border border-violet-500/20 rounded-2xl overflow-hidden">
-      <div className="px-5 py-3.5 border-b border-white/[0.05] flex items-center gap-2">
-        {editing ? <Pencil size={14} className="text-violet-400" /> : <Plus size={14} className="text-violet-400" />}
-        <span className="text-sm font-semibold text-white/70">{editing ? `Edit rule · @${editing.account?.username.replace(/^@/, "")}` : "New auto-reply rule"}</span>
-      </div>
-
-      <div className="px-5 py-5 space-y-5">
-        <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-          <div>
-            <label className="text-xs font-medium text-white/40 block mb-1.5" htmlFor="rule-account">Account</label>
-            {editing ? (
-              <div className={`${inputCls} text-white/50`}>@{editing.account?.username.replace(/^@/, "")} ({editing.account?.platform})</div>
-            ) : (
-              <select id="rule-account" className={inputCls} value={form.accountId} onChange={(e) => setForm((f) => ({ ...f, accountId: e.target.value }))}>
-                <option value="">Select account…</option>
-                {accounts.map((a) => (
-                  <option key={a.id} value={a.id} disabled={!supported(a.platform)} className="bg-d12">
-                    @{a.username.replace(/^@/, "")} ({a.platform}){supported(a.platform) ? "" : " — not supported yet"}
-                  </option>
-                ))}
-              </select>
-            )}
-            {!editing && accounts.length > 0 && !accounts.some((a) => supported(a.platform)) && (
-              <p className="text-[11px] text-amber-300/70 mt-1.5">
-                Auto-replies work on YouTube and Instagram. <Link href="/accounts" className="underline">Connect one</Link>.
-              </p>
-            )}
-          </div>
-          <div>
-            <label className="text-xs font-medium text-white/40 block mb-1.5">
-              Trigger keywords <span className="text-white/20 font-normal">— empty = every comment</span>
-            </label>
-            <KeywordInput value={form.keywords} onChange={(keywords) => setForm((f) => ({ ...f, keywords }))} />
-          </div>
+    <li className="px-4 sm:px-5 py-4 border-b border-white/[0.05] last:border-0">
+      <div className="flex items-start gap-3">
+        <span className="mt-0.5 flex-shrink-0"><BrandIcon platform={r.account.platform} size={17} /></span>
+        <div className={cn("min-w-0 flex-1", !r.isActive && "opacity-60")}>
+          <p className="text-[13px] font-medium text-white/85 break-words">{whatItAnswers(r.triggerKeyword)}</p>
+          <p className="text-[13px] text-white/60 mt-1 flex gap-1.5"><CornerDownRight size={13} className="mt-0.5 flex-shrink-0 text-white/30" /><span className="line-clamp-2 min-w-0 break-words">{variants[0]}{variants.length > 1 && <span className="text-white/40"> (+{plural(variants.length - 1, "version")})</span>}</span></p>
+          <p className="text-[12px] text-white/40 mt-1.5">{at(r.account.username)} · {plural(r.repliesSent ?? 0, "reply", "replies")} sent{r.lastReplyAt && `, last ${ago(r.lastReplyAt)}`}{!r.isActive && " · off"}</p>
+          {r.isActive && (off
+            ? <p className="text-[12px] text-amber-200 mt-1.5">{at(r.account.username)} is paused or disconnected, so this rule isn&apos;t running. <Link href="/accounts" className="font-semibold underline">Open Accounts</Link></p>
+            : unused ? <p className="text-[12px] text-amber-200 mt-1.5">Never gets a turn: another rule already answers every comment on this account.</p>
+            : r.lastError && <p className="text-[12px] text-amber-200 mt-1.5">{r.lastError}</p>)}
         </div>
-
-        {/* Reply variations */}
-        <div className="space-y-2">
-          <div className="flex items-center justify-between">
-            <label className="text-xs font-medium text-white/40">
-              Reply {form.variants.length > 1 && <span className="text-white/20 font-normal">— one picked per comment</span>}
-            </label>
-            <div className="flex items-center gap-1.5">
-              <button type="button" onClick={() => insertAtCursor("{name}")}
-                className="text-[11px] font-mono px-2 py-1 rounded-md bg-white/[0.05] border border-white/[0.07] text-violet-300/80 hover:bg-white/[0.09]"
-                title="Insert the commenter's name">
-                {"{name}"}
-              </button>
-              <EmojiPicker onSelect={(emoji) => insertAtCursor(emoji)} />
-            </div>
-          </div>
-          {form.variants.map((v, i) => (
-            <div key={i} className="relative">
-              <textarea
-                ref={(el) => { refs.current[i] = el; }}
-                rows={2}
-                maxLength={MAX_TEMPLATE_LENGTH}
-                value={v}
-                onFocus={() => setFocused(i)}
-                onChange={(e) => setVariant(i, e.target.value)}
-                placeholder={i === 0 ? "Thanks {name}! Check the link in bio for more 🙌" : "Another way to say it, so replies don't look copy-pasted"}
-                aria-label={`Reply variation ${i + 1}`}
-                className={`${inputCls} resize-none pr-16`}
-              />
-              <div className="absolute right-2 top-2 flex items-center gap-1">
-                <span className={`text-[10px] font-mono tabular-nums ${v.length > MAX_TEMPLATE_LENGTH * 0.8 ? "text-amber-400/70" : "text-white/20"}`}>
-                  {v.length}/{MAX_TEMPLATE_LENGTH}
-                </span>
-                {form.variants.length > 1 && (
-                  <button type="button" aria-label={`Remove variation ${i + 1}`}
-                    onClick={() => setForm((f) => ({ ...f, variants: f.variants.filter((_, j) => j !== i) }))}
-                    className="p-0.5 rounded text-white/25 hover:text-red-400"><X size={12} /></button>
-                )}
-              </div>
-            </div>
-          ))}
-          {form.variants.length < 10 && (
-            <button type="button" onClick={() => setForm((f) => ({ ...f, variants: [...f.variants, ""] }))}
-              className="flex items-center gap-1.5 text-xs text-violet-300/80 hover:text-violet-200">
-              <Plus size={12} /> Add a variation
-            </button>
-          )}
-          {sample.trim() && (
-            <div className="flex items-start gap-2 rounded-lg bg-white/[0.03] border border-white/[0.05] px-3 py-2">
-              <CornerDownRight size={12} className="text-white/25 mt-0.5 flex-shrink-0" />
-              <p className="text-xs text-white/55"><span className="text-white/25">Preview: </span>{renderReply(sample, { name: "@sarah" })}</p>
-            </div>
-          )}
-        </div>
-
-        <label className="flex items-center gap-2 text-sm text-white/45 cursor-pointer select-none w-fit">
-          <Toggle label="Reply to comments" checked={form.respondToComments} onChange={(v) => setForm((f) => ({ ...f, respondToComments: v }))} />
-          Reply to new comments
-        </label>
-
-        {error && (
-          <div className="flex items-center gap-2 text-sm text-red-400 bg-red-500/10 border border-red-500/20 rounded-lg px-4 py-2.5">
-            <AlertCircle size={14} className="flex-shrink-0" /> {error}
-          </div>
-        )}
-
-        <div className="flex items-center gap-3">
-          <button type="button" onClick={save} disabled={saving}
-            className="flex items-center gap-2 px-4 py-2 bg-violet-600 hover:bg-violet-500 disabled:opacity-40 text-white rounded-lg text-sm font-medium transition-colors">
-            {saving ? <Loader2 size={14} className="animate-spin" /> : <Check size={14} />}
-            {saving ? "Saving…" : editing ? "Save changes" : "Create rule"}
-          </button>
-          <button type="button" onClick={onCancel} className="px-3 py-2 text-white/30 hover:text-white/60 text-sm transition-colors">Cancel</button>
-          {!editing && <p className="text-[11px] text-white/25 ml-auto hidden sm:block">Only comments posted after you create the rule get a reply.</p>}
+        <div className="flex items-center gap-1 flex-shrink-0">
+          <Switch label={r.isActive ? "Turn off this rule" : "Turn on this rule"} checked={r.isActive} busy={busy} onChange={() => void run(onToggle)} />
+          <button type="button" onClick={onEdit} title="Edit" aria-label="Edit rule" className="p-1.5 ml-1 text-white/45 hover:text-white rounded-lg hover:bg-white/[0.07]"><Pencil size={14} /></button>
+          <button type="button" onClick={() => setAsking(true)} title="Delete" aria-label="Delete rule" className="p-1.5 text-white/45 hover:text-rose-300 rounded-lg hover:bg-rose-500/10"><Trash2 size={14} /></button>
         </div>
       </div>
-    </div>
-  );
-}
-
-// ── Rule tester ──────────────────────────────────────────────────────────────
-
-function RuleTester({ rules }: { rules: AutoResponse[] }) {
-  const [text, setText] = useState("");
-  const [accountId, setAccountId] = useState<number | "">("");
-  const accountsWithRules = [...new Map(rules.map((r) => [r.accountId, r.account])).entries()];
-  const scoped = rules.filter((r) => r.isActive && (accountId === "" || r.accountId === accountId));
-  const rule = text.trim() ? pickRule(scoped, text) : null;
-
-  return (
-    <div className="bg-d12 border border-white/[0.06] rounded-2xl p-4 mb-5">
-      <div className="flex items-center gap-2 mb-3">
-        <FlaskConical size={14} className="text-sky-300" />
-        <span className="text-sm font-semibold text-white/70">Test a comment</span>
-        <span className="text-[11px] text-white/25">See which rule would answer it — nothing is posted.</span>
-      </div>
-      <div className="flex flex-col sm:flex-row gap-2">
-        {accountsWithRules.length > 1 && (
-          <select className={`${inputCls} sm:w-44`} value={accountId} onChange={(e) => setAccountId(e.target.value ? Number(e.target.value) : "")} aria-label="Account to test">
-            <option value="" className="bg-d12">All accounts</option>
-            {accountsWithRules.map(([id, a]) => <option key={id} value={id} className="bg-d12">@{a?.username.replace(/^@/, "")}</option>)}
-          </select>
-        )}
-        <input className={inputCls} value={text} onChange={(e) => setText(e.target.value)} placeholder="e.g. what's the price of this?" aria-label="Sample comment" />
-      </div>
-      {text.trim() && (
-        <div className={`mt-3 rounded-lg border px-3 py-2.5 text-xs ${rule ? "border-emerald-500/20 bg-emerald-500/[0.06]" : "border-white/[0.06] bg-white/[0.02]"}`}>
-          {rule ? (
-            <>
-              <p className="text-emerald-300/90 font-medium mb-1">
-                Answered by @{rule.account?.username.replace(/^@/, "")} · {parseKeywords(rule.triggerKeyword).length ? `keywords: ${parseKeywords(rule.triggerKeyword).join(", ")}` : "catch-all rule"}
-              </p>
-              <p className="text-white/60 flex gap-1.5"><CornerDownRight size={12} className="mt-0.5 flex-shrink-0 text-white/25" />
-                {renderReply(pickVariant(rule.responseTemplate, text), { name: "@viewer" })}
-              </p>
-            </>
-          ) : (
-            <p className="text-white/40">No active rule matches — this comment wouldn&apos;t get a reply.</p>
-          )}
+      {asking && (
+        <div role="alertdialog" aria-label="Delete this rule?" className="mt-3 flex flex-wrap items-center gap-2 rounded-xl border border-white/10 bg-white/[0.04] px-3.5 py-2.5 text-[13px] text-white/75">
+          <span className="mr-auto">Delete this rule? Replies it already sent stay on {r.account.platform === "youtube" ? "YouTube" : "Instagram"}.</span>
+          <button type="button" onClick={() => setAsking(false)} className="px-3 py-1.5 rounded-lg text-white/60 hover:text-white">Keep</button>
+          <button type="button" disabled={busy} onClick={() => void run(onDelete)} className="px-3 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-500 text-[#fff] font-semibold disabled:opacity-50">Delete</button>
         </div>
       )}
-    </div>
+    </li>
   );
 }
 
-// ── Page ─────────────────────────────────────────────────────────────────────
+/** Which rule would answer a comment. Nothing is posted. */
+function Tester({ rules }: { rules: Rule[] }) {
+  const accounts = [...new Map(rules.map((r) => [r.accountId, r.account])).entries()];
+  const [chosen, setChosen] = useState<number | null>(null);
+  const [text, setText] = useState("");
+  const accountId = accounts.some(([id]) => id === chosen) ? chosen! : accounts[0]?.[0];
+  const rule = text.trim() ? pickRule(rules.filter((r) => r.isActive && r.accountId === accountId), text) : null;
+  return (
+    <section aria-label="Try a comment" className="bg-d12 border border-white/[0.06] rounded-2xl p-4 sm:p-5 mb-5">
+      <h2 className="text-[15px] font-semibold text-white/85">Try a comment</h2>
+      <p className="text-[12px] text-white/45 mt-0.5 mb-3">See what Vybe would reply. Nothing is posted.</p>
+      <div className="flex flex-col sm:flex-row gap-2">
+        {accounts.length > 1 && (
+          <select className={cn(inputCls, "sm:w-52")} value={accountId} onChange={(e) => setChosen(Number(e.target.value))} aria-label="Account to try">
+            {accounts.map(([id, a]) => <option key={id} value={id} className="bg-d12">{at(a.username)}</option>)}
+          </select>
+        )}
+        <input className={inputCls} value={text} onChange={(e) => setText(e.target.value)} placeholder="where can I find this?" aria-label="Comment to try" />
+      </div>
+      {text.trim() && (
+        <p role="status" className="mt-3 flex gap-2 text-[13px] text-white/75"><CornerDownRight size={14} className="mt-0.5 flex-shrink-0 text-white/35" />
+          {rule ? <span className="min-w-0 break-words">{renderReply(pickVariant(rule.responseTemplate, text), { name: "@viewer" })}</span> : <span className="text-white/50">No reply for this comment.</span>}
+        </p>
+      )}
+    </section>
+  );
+}
+
+function replyUrl(r: Reply): string | null {
+  if (r.platform === "youtube") return r.platformPostId ? `https://youtube.com/watch?v=${r.platformPostId}&lc=${r.commentId}` : null;
+  return r.platform === "instagram" ? `https://instagram.com/${r.username.replace(/^@/, "")}/` : null;
+}
+
+function History({ replies }: { replies: Reply[] }) {
+  const [failedOnly, setFailedOnly] = useState(false);
+  const failed = replies.filter((r) => r.status !== "sent");
+  const shown = failedOnly && failed.length ? failed : replies;
+  const { pageItems, ...pager } = usePagination(shown, 15);
+  if (!replies.length) return null;
+  return (
+    <section aria-label="Replies" className="bg-d12 border border-white/[0.06] rounded-2xl overflow-hidden">
+      <div className="px-4 sm:px-5 py-3.5 border-b border-white/[0.05] flex items-center justify-between gap-3">
+        <h2 className="text-[15px] font-semibold text-white/85">Latest replies</h2>
+        {failed.length > 0 && (
+          <button type="button" aria-pressed={failedOnly} onClick={() => { setFailedOnly((v) => !v); pager.setPage(1); }}
+            className={cn("px-2.5 py-1 rounded-lg text-[12px] font-medium", failedOnly ? "bg-white/[0.12] text-white/90" : "text-white/50 hover:bg-white/[0.06]")}>Not sent ({failed.length})</button>
+        )}
+      </div>
+      <ul>
+        {pageItems.map((r) => {
+          const url = replyUrl(r);
+          return (
+            <li key={r.id} className="px-4 sm:px-5 py-3.5 border-b border-white/[0.05] last:border-0 text-[13px]">
+              <div className="flex items-center gap-2 text-[12px] text-white/40">
+                <BrandIcon platform={r.platform} size={12} />
+                <span className="truncate min-w-0">{r.postTitle || at(r.username)}</span>
+                <span className="ml-auto flex-shrink-0">{ago(r.createdAt)}</span>
+                {url && <a href={url} target="_blank" rel="noopener noreferrer" aria-label="Open it on the platform" title={r.platform === "youtube" ? "Open the comment" : "Open the profile"} className="p-1 -m-1 text-white/40 hover:text-white"><ExternalLink size={12} /></a>}
+              </div>
+              <p className="text-white/70 mt-1 break-words"><span className="font-medium text-white/85">{r.commentAuthor ? at(r.commentAuthor) : "Someone"}</span> {r.commentText}</p>
+              <p className={cn("mt-1 flex gap-1.5 break-words", r.status === "sent" ? "text-white/55" : "text-white/40")}><CornerDownRight size={13} className="flex-shrink-0 mt-0.5 text-white/30" /><span className="min-w-0">{r.replyText}</span></p>
+              {r.status !== "sent" && (
+                <p className="mt-1 text-[12px] text-amber-200">{r.status === "failed" ? `Not sent. ${r.error ?? ""}` : "Vybe was interrupted, so this one may not have gone out."} Vybe won&apos;t try again, so it can&apos;t reply twice.</p>
+              )}
+            </li>
+          );
+        })}
+      </ul>
+      <Pagination pager={pager} />
+    </section>
+  );
+}
 
 export default function ResponsesPage() {
-  const [accounts, setAccounts]   = useState<Account[]>([]);
-  const [responses, setResponses] = useState<AutoResponse[]>([]);
-  const [activity, setActivity]   = useState<LogRow[]>([]);
-  const [tab, setTab]             = useState<"rules" | "activity">("rules");
-  const [formOpen, setFormOpen]   = useState(false);
-  const [editing, setEditing]     = useState<AutoResponse | null>(null);
-  const [running, setRunning]     = useState(false);
-  const [runResult, setRunResult] = useState<{ ok: boolean; msg: string; notes?: string[] } | null>(null);
+  const [state, setState] = useState<"loading" | "ready" | "error">("loading");
+  const [accounts, setAccounts] = useState<Account[]>([]);
+  const [rules, setRules] = useState<Rule[]>([]);
+  const [replies, setReplies] = useState<Reply[]>([]);
+  const [today, setToday] = useState<Record<string, number>>({});
+  const [form, setForm] = useState<{ editing: Rule | null; start: Draft; key: number } | null>(null);
+  const [checking, setChecking] = useState(false);
+  const [message, setMessage] = useState<Message | null>(null);
+  const top = useRef<HTMLDivElement>(null);
 
-  const loadRules = () => safeFetch<AutoResponse[]>("/api/responses", undefined, []).then(setResponses);
-  const loadActivity = () => safeFetch<LogRow[]>("/api/responses/activity", undefined, []).then(setActivity);
-
-  useEffect(() => {
-    safeFetch<Account[]>("/api/accounts", undefined, []).then(setAccounts);
-    loadRules();
-    loadActivity();
+  const load = useCallback(async () => {
+    const [a, r, h] = await Promise.all([
+      safeFetch<Account[] | null>("/api/accounts", undefined, null),
+      safeFetch<Rule[] | null>("/api/responses", undefined, null),
+      safeFetch<{ items: Reply[]; today: Record<string, number> } | null>("/api/responses/activity", undefined, null),
+    ]);
+    if (a) setAccounts(a);
+    if (r) setRules(r);
+    if (h) { setReplies(h.items); setToday(h.today); }
+    setState((s) => (a && r && h ? "ready" : s === "ready" ? s : "error"));
   }, []);
+  useEffect(() => { const t = setTimeout(() => void load(), 0); return () => clearTimeout(t); }, [load]);
 
-  async function runNow() {
-    setRunning(true);
-    setRunResult(null);
+  const open = (editing: Rule | null, start: Draft) => {
+    setMessage(null);
+    setForm((f) => ({ editing, start, key: (f?.key ?? 0) + 1 }));
+    top.current?.scrollIntoView({ behavior: "smooth", block: "start" });
+  };
+
+  async function checkNow() {
+    setChecking(true); setMessage(null);
     try {
-      const res  = await fetch("/api/auto-respond", { method: "POST" });
-      const data = await res.json() as { error?: string; checked?: number; replied?: number; failed?: number; errors?: string[] };
-      if (!res.ok) throw new Error(data.error ?? "Failed");
-      await Promise.all([loadRules(), loadActivity()]);
-      const c = data.checked ?? 0, r = data.replied ?? 0, f = data.failed ?? 0;
-      setRunResult({
-        ok: f === 0 && !(data.errors?.length),
-        msg: `Checked ${c} comment${c !== 1 ? "s" : ""} · sent ${r} repl${r !== 1 ? "ies" : "y"}${f ? ` · ${f} failed` : ""}`,
-        notes: data.errors,
+      const res = await fetch("/api/auto-respond", { method: "POST" });
+      const d = await parseJsonResponse(res) as { error?: string; replied: number; failed: number; errors: string[] };
+      if (!res.ok) throw new Error(d.error);
+      setMessage({
+        ok: !d.failed && !d.errors.length, notes: d.errors,
+        text: d.replied ? `Sent ${plural(d.replied, "reply", "replies")}.` : d.failed || d.errors.length ? "No replies were sent." : "No new comments to answer.",
       });
     } catch (e) {
-      setRunResult({ ok: false, msg: e instanceof Error ? e.message : "Run failed" });
+      setMessage({ ok: false, text: why(e, "The check couldn't run. Check your connection and try again.") });
     }
-    setRunning(false);
+    await load();
+    setChecking(false);
   }
 
-  function openNew() { setEditing(null); setFormOpen(true); }
-  function openEdit(r: AutoResponse) {
-    setEditing(r);
-    setFormOpen(true);
-    window.scrollTo({ top: 0, behavior: "smooth" });
-  }
-  function closeForm() { setFormOpen(false); setEditing(null); }
-
-  async function remove(r: AutoResponse) {
-    if (!confirm(`Delete this rule for @${r.account?.username.replace(/^@/, "")}? Its reply history stays in Activity.`)) return;
-    setResponses((prev) => prev.filter((x) => x.id !== r.id));
-    await fetch("/api/responses", { method: "DELETE", body: JSON.stringify({ id: r.id }), headers: { "Content-Type": "application/json" } });
-  }
-
-  async function toggle(r: AutoResponse) {
-    setResponses((prev) => prev.map((x) => (x.id === r.id ? { ...x, isActive: !r.isActive, lastError: r.isActive ? x.lastError : null } : x)));
-    await fetch("/api/responses", { method: "PATCH", body: JSON.stringify({ id: r.id, isActive: !r.isActive }), headers: { "Content-Type": "application/json" } });
+  async function change(r: Rule, method: "PATCH" | "DELETE", body: object, failed: string) {
+    setMessage(null);
+    try {
+      const res = await fetch("/api/responses", { method, headers: { "Content-Type": "application/json" }, body: JSON.stringify({ id: r.id, ...body }) });
+      const d = await parseJsonResponse(res);
+      if (!res.ok) throw new Error(d.error);
+      if (method === "DELETE" && form?.editing?.id === r.id) setForm(null);
+    } catch (e) {
+      setMessage({ ok: false, text: why(e, failed) });
+    }
+    await load();
   }
 
-  const activeCount = responses.filter((r) => r.isActive).length;
-  const totalSent   = responses.reduce((s, r) => s + (r.repliesSent ?? 0), 0);
-  const lastChecked = responses.map((r) => parseDbTime(r.lastCheckedAt)).sort((a, b) => b - a)[0];
-  const problems    = responses.filter((r) => r.isActive && r.lastError);
-  const { pageItems: pagedRules, ...pager } = usePagination(responses, 12);
+  const active = rules.filter((r) => r.isActive);
+  const running = active.filter((r) => r.account.isActive !== false);
+  const unused = new Set([...new Set(active.map((r) => r.accountId))].flatMap((id) => [...unusedRules(active.filter((r) => r.accountId === id))]));
+  const lastChecked = Math.max(0, ...running.map((r) => parseDbTime(r.lastCheckedAt)));
+  const sentToday = Object.values(today).reduce((s, n) => s + n, 0);
+  const full = accounts.filter((a) => (today[a.id] ?? 0) >= MAX_REPLIES_PER_DAY);
+  const broken = accounts.filter((a) => a.needsReconnect && running.some((r) => r.accountId === a.id));
+  const canStart = accounts.some((a) => supported(a.platform));
 
   return (
     <div className="min-h-full bg-d0a text-white">
-      <div className="max-w-4xl mx-auto px-4 sm:px-8 py-6 sm:py-8">
-
-        <PageHeader
-          eyebrow="Auto-Respond"
-          title="Reply on autopilot"
-          description="Auto-reply to new comments on your YouTube and Instagram posts."
-          actions={<>
-            <button onClick={runNow} disabled={running || activeCount === 0}
-              title={activeCount === 0 ? "Turn on a rule first" : "Check for new comments now"}
-              className="flex items-center gap-2 px-4 py-2 bg-white/[0.06] hover:bg-white/[0.09] border border-white/[0.08] text-white/70 rounded-lg text-sm font-medium transition-colors disabled:opacity-40">
-              {running ? <><Loader2 size={14} className="animate-spin" /> Checking…</> : <><Zap size={14} /> Run now</>}
+      <div ref={top} className="max-w-4xl mx-auto px-4 sm:px-8 py-6 sm:py-8">
+        <PageHeader eyebrow="Auto-Respond" title="Reply on autopilot"
+          description={running.length
+            ? <>{plural(running.length, "rule")} on · {plural(sentToday, "reply", "replies")} in 24 hours{lastChecked > 0 && ` · checked ${ago(new Date(lastChecked).toISOString())}`}</>
+            : "Answers new comments on your YouTube and Instagram posts for you."}
+          actions={state === "ready" && rules.length > 0 && !form && <>
+            <button type="button" onClick={checkNow} disabled={checking || !running.length} title="Looks for new comments and replies to them"
+              className="flex items-center gap-2 px-3.5 py-2 bg-white/[0.06] hover:bg-white/[0.09] border border-white/[0.08] text-white/70 rounded-lg text-sm font-medium disabled:opacity-40">
+              {checking ? <Loader2 size={14} className="animate-spin" /> : <RefreshCw size={14} />} <span className="hidden sm:inline">{checking ? "Checking…" : "Check now"}</span>
             </button>
-            <button onClick={() => (formOpen ? closeForm() : openNew())}
-              className={`flex items-center gap-2 px-4 py-2 rounded-lg text-sm font-medium transition-colors ${formOpen
-                ? "bg-white/[0.06] border border-white/[0.08] text-white/70 hover:bg-white/[0.09]"
-                : "bg-violet-600 hover:bg-violet-500 text-white"}`}>
-              {formOpen ? <><X size={14} /> Cancel</> : <><Plus size={14} /> New rule</>}
-            </button>
-          </>}
-        />
+            <button type="button" onClick={() => open(null, BLANK)} className="flex items-center gap-2 px-3.5 py-2 bg-violet-600 hover:bg-violet-500 text-[#fff] rounded-lg text-sm font-semibold"><Plus size={14} /> New rule</button>
+          </>} />
 
-        {runResult && (
-          <div className={`mb-5 px-4 py-3 rounded-xl text-sm border ${runResult.ok
-            ? "bg-green-500/10 border-green-500/20 text-green-400" : "bg-amber-500/10 border-amber-500/20 text-amber-300"}`}>
-            <div className="flex items-center gap-2 font-medium">
-              {runResult.ok ? <Check size={14} /> : <AlertCircle size={14} />}
-              {runResult.msg}
-              <button onClick={() => setRunResult(null)} className="ml-auto opacity-50 hover:opacity-100" aria-label="Dismiss"><X size={13} /></button>
+        <div className="space-y-3 mb-5 empty:hidden">
+          {message && (
+            <div role={message.ok ? "status" : "alert"} className={cn("flex items-start gap-2.5 rounded-xl border px-4 py-3 text-[13px]", message.ok ? "border-emerald-500/25 bg-emerald-500/[0.08] text-emerald-100" : "border-amber-500/25 bg-amber-500/[0.08] text-amber-100")}>
+              {message.ok ? <Check size={15} className="mt-0.5 flex-shrink-0" /> : <AlertCircle size={15} className="mt-0.5 flex-shrink-0" />}
+              <div className="min-w-0 flex-1 break-words"><p className="font-medium">{message.text}</p>{message.notes?.map((n) => <p key={n} className="opacity-85 mt-0.5">{n}</p>)}</div>
+              <button type="button" onClick={() => setMessage(null)} aria-label="Dismiss" className="p-0.5 opacity-60 hover:opacity-100"><X size={14} /></button>
             </div>
-            {runResult.notes?.map((n, i) => <p key={i} className="text-xs opacity-75 mt-1 pl-6">{n}</p>)}
-          </div>
-        )}
-
-        {problems.length > 0 && !runResult && (
-          <div className="mb-5 flex items-start gap-2.5 px-4 py-3 rounded-xl bg-red-500/10 border border-red-500/20 text-sm">
-            <AlertTriangle size={15} className="text-red-400 flex-shrink-0 mt-0.5" />
-            <div className="min-w-0">
-              <p className="text-red-300 font-medium">{problems.length} rule{problems.length > 1 ? "s" : ""} couldn&apos;t run last time</p>
-              <p className="text-xs text-red-200/60 mt-0.5 truncate">{problems[0].lastError}</p>
+          )}
+          {broken.map((a) => (
+            <div key={a.id} className="flex flex-wrap items-center gap-x-3 gap-y-2 rounded-xl border border-amber-500/25 bg-amber-500/[0.08] px-4 py-3 text-[13px] text-amber-100">
+              <BrandIcon platform={a.platform} size={15} /><span className="flex-1 min-w-[180px]">{at(a.username)} lost its connection, so its comments aren&apos;t being answered.</span>
+              <Link href="/accounts" className="px-3 py-1.5 rounded-lg bg-white/[0.1] hover:bg-white/[0.16] font-semibold">Reconnect</Link>
             </div>
-            <Link href="/accounts" className="ml-auto text-xs text-red-200 underline flex-shrink-0">Reconnect</Link>
-          </div>
-        )}
-
-        {/* Stats */}
-        {responses.length > 0 && (
-          <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 mb-5">
-            {[
-              { label: "Active rules",  value: `${activeCount}/${responses.length}`, icon: Power, color: "text-emerald-300", glow: "bg-emerald-500/20" },
-              { label: "Replies sent",  value: totalSent.toLocaleString(),           icon: Send,  color: "text-violet-300",  glow: "bg-violet-500/20" },
-              { label: "Last check",    value: lastChecked ? ago(new Date(lastChecked).toISOString()) : "never", icon: Clock, color: "text-sky-300", glow: "bg-sky-500/20", small: true },
-              { label: "Daily limit",   value: `${MAX_REPLIES_PER_DAY}/acct`,        icon: ShieldCheck, color: "text-amber-300", glow: "bg-amber-500/20", small: true },
-            ].map(({ label, value, icon: Icon, color, glow, small }) => (
-              <div key={label} className="relative overflow-hidden bg-gradient-to-br from-d16 to-d0e border border-white/[0.06] rounded-2xl p-4">
-                <div className={`absolute -right-5 -top-5 w-16 h-16 rounded-full blur-2xl ${glow} pointer-events-none`} />
-                <div className="relative">
-                  <div className="flex items-center justify-between mb-3">
-                    <span className="text-[10px] uppercase tracking-wider text-white/35 font-semibold">{label}</span>
-                    <Icon size={14} className={color} />
-                  </div>
-                  <div className={`${small ? "text-base" : "text-2xl"} font-bold text-white/95 leading-none tabular-nums`}>{value}</div>
-                </div>
-              </div>
-            ))}
-          </div>
-        )}
-
-        {formOpen && (
-          <RuleForm
-            key={editing?.id ?? "new"}
-            accounts={accounts}
-            editing={editing}
-            initial={editing ? {
-              accountId: String(editing.accountId),
-              keywords: parseKeywords(editing.triggerKeyword),
-              variants: splitVariants(editing.responseTemplate).length ? splitVariants(editing.responseTemplate) : [""],
-              respondToComments: editing.respondToComments,
-            } : EMPTY_FORM}
-            onCancel={closeForm}
-            onSaved={(row) => {
-              setResponses((prev) => (editing ? prev.map((x) => (x.id === row.id ? row : x)) : [...prev, row]));
-              closeForm();
-            }}
-          />
-        )}
-
-        {responses.length > 0 && (
-          <div className="flex gap-1.5 mb-4" role="tablist">
-            {([["rules", "Rules", Bot, responses.length], ["activity", "Activity", Activity, activity.length]] as const).map(([key, label, Icon, n]) => (
-              <button key={key} role="tab" aria-selected={tab === key} onClick={() => setTab(key)}
-                className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium transition-colors ${tab === key ? "bg-white/[0.08] text-white/85" : "text-white/35 hover:text-white/60 hover:bg-white/[0.04]"}`}>
-                <Icon size={13} /> {label}
-                <span className={`text-[10px] tabular-nums rounded-full px-1.5 py-px ${tab === key ? "bg-violet-500/25 text-violet-200" : "bg-white/[0.06] text-white/30"}`}>{n}</span>
-              </button>
-            ))}
-          </div>
-        )}
-
-        {responses.length === 0 ? (
-          !formOpen && (
-            <div className="bg-d12 border border-white/[0.06] rounded-2xl px-6 py-14 text-center">
-              <div className="inline-flex p-4 bg-white/[0.03] rounded-2xl mb-4 border border-white/[0.05]">
-                <Bot size={28} className="text-white/15" />
-              </div>
-              <p className="text-white/50 text-sm font-semibold mb-1">No rules yet</p>
-              <p className="text-white/25 text-xs max-w-sm mx-auto leading-relaxed mb-5">
-                Reply to every new comment, or only ones mentioning words like &ldquo;price&rdquo; or &ldquo;link&rdquo;. Works on YouTube and Instagram.
-              </p>
-              <button onClick={openNew} className="inline-flex items-center gap-2 px-4 py-2 bg-violet-600 hover:bg-violet-500 text-white rounded-lg text-sm font-medium transition-colors">
-                <Plus size={14} /> Create your first rule
-              </button>
-            </div>
-          )
-        ) : tab === "rules" ? (
-          <>
-            <RuleTester rules={responses} />
-            <div className="bg-d12 border border-white/[0.06] rounded-2xl overflow-hidden">
-              {pagedRules.map((r, i) => {
-                const pc = PLATFORM[r.account?.platform ?? ""] ?? fallbackPlatform;
-                const kws = parseKeywords(r.triggerKeyword);
-                const variants = splitVariants(r.responseTemplate);
-                const accountPaused = r.account?.isActive === false;
-                return (
-                  <div key={r.id} className={`border-l-2 ${i !== 0 ? "border-t border-white/[0.05]" : ""} ${r.isActive ? "" : "opacity-60"}`} style={{ borderLeftColor: pc.leftColor }}>
-                    <div className="px-5 py-4 space-y-2.5">
-                      <div className="flex items-center gap-2 flex-wrap">
-                        <span className={`inline-flex items-center gap-1.5 text-xs font-medium px-2 py-1 rounded-lg border ${pc.bg} ${pc.text} ${pc.border}`}>
-                          <span className={`w-1.5 h-1.5 rounded-full ${pc.dot}`} /> {pc.label}
-                        </span>
-                        <span className="text-sm font-medium text-white/65 truncate">@{r.account?.username ?? "unknown"}</span>
-                        {kws.length ? kws.map((k) => (
-                          <span key={k} className="inline-flex items-center gap-1 text-xs bg-amber-500/10 text-amber-400/80 border border-amber-500/20 px-2 py-0.5 rounded-lg">
-                            <Hash size={10} />{k}
-                          </span>
-                        )) : (
-                          <span className="text-xs text-white/30 bg-white/[0.04] border border-white/[0.06] px-2 py-0.5 rounded-lg">all comments</span>
-                        )}
-
-                        <div className="ml-auto flex items-center gap-1">
-                          <Toggle label={r.isActive ? "Pause rule" : "Activate rule"} checked={r.isActive} onChange={() => toggle(r)} />
-                          <button onClick={() => openEdit(r)} title="Edit rule" aria-label="Edit rule"
-                            className="p-1.5 text-white/30 hover:text-white/80 rounded-lg hover:bg-white/[0.06] transition-colors"><Pencil size={14} /></button>
-                          <button onClick={() => remove(r)} title="Delete rule" aria-label="Delete rule"
-                            className="p-1.5 text-white/30 hover:text-red-400 rounded-lg hover:bg-red-500/10 transition-colors"><Trash2 size={14} /></button>
-                        </div>
-                      </div>
-
-                      <div className="flex items-start gap-2">
-                        <MessageSquare size={12} className="text-white/20 flex-shrink-0 mt-0.5" />
-                        <p className="text-xs text-white/45 italic line-clamp-2">&ldquo;{variants[0]}&rdquo;</p>
-                        {variants.length > 1 && (
-                          <span className="text-[10px] text-violet-300/70 bg-violet-500/10 border border-violet-500/20 rounded px-1.5 py-px flex-shrink-0">+{variants.length - 1} variation{variants.length > 2 ? "s" : ""}</span>
-                        )}
-                      </div>
-
-                      <div className="flex items-center gap-x-4 gap-y-1 flex-wrap text-[11px] text-white/30">
-                        <span className="flex items-center gap-1"><Send size={10} /> {(r.repliesSent ?? 0).toLocaleString()} sent</span>
-                        <span className="flex items-center gap-1"><Clock size={10} /> checked {ago(r.lastCheckedAt)}</span>
-                        {r.lastReplyAt && <span>last reply {ago(r.lastReplyAt)}</span>}
-                        {accountPaused && <span className="text-amber-300/70">account paused — rule won&apos;t run</span>}
-                      </div>
-
-                      {r.isActive && r.lastError && (
-                        <p className="flex items-start gap-1.5 text-[11px] text-red-300/80 bg-red-500/[0.07] border border-red-500/15 rounded-lg px-2.5 py-1.5">
-                          <AlertCircle size={11} className="flex-shrink-0 mt-0.5" /> {r.lastError}
-                        </p>
-                      )}
-                    </div>
-                  </div>
-                );
-              })}
-              <Pagination pager={pager} />
-            </div>
-          </>
-        ) : (
-          <div className="bg-d12 border border-white/[0.06] rounded-2xl overflow-hidden">
-            {activity.length === 0 ? (
-              <div className="px-6 py-12 text-center text-sm text-white/30">No replies yet. They&apos;ll show up here as comments come in.</div>
-            ) : activity.map((a, i) => {
-              const pc = PLATFORM[a.platform] ?? fallbackPlatform;
-              return (
-                <div key={a.id} className={`px-5 py-3.5 space-y-1.5 ${i ? "border-t border-white/[0.04]" : ""}`}>
-                  <div className="flex items-center gap-2 text-[11px] text-white/30">
-                    <span className={`w-1.5 h-1.5 rounded-full ${pc.dot}`} />
-                    <span className="text-white/50">@{a.username.replace(/^@/, "")}</span>
-                    {a.postContent && <span className="truncate">on &ldquo;{a.postContent}&rdquo;</span>}
-                    <span className="ml-auto flex-shrink-0">{ago(a.createdAt)}</span>
-                    <span className={`flex-shrink-0 text-[10px] px-1.5 py-px rounded border ${
-                      a.status === "sent" ? "text-emerald-300 border-emerald-500/25 bg-emerald-500/10"
-                      : a.status === "failed" ? "text-red-300 border-red-500/25 bg-red-500/10"
-                      : "text-white/40 border-white/10"}`}>{a.status}</span>
-                  </div>
-                  <p className="text-xs text-white/60"><span className="text-white/35 font-medium">{a.commentAuthor}:</span> {a.commentText}</p>
-                  <p className="text-xs text-violet-200/70 flex gap-1.5"><CornerDownRight size={12} className="flex-shrink-0 mt-0.5 text-white/25" /> {a.replyText}</p>
-                  {a.error && <p className="text-[11px] text-red-300/70 pl-5">{a.error}</p>}
-                </div>
-              );
-            })}
-          </div>
-        )}
-
-        {/* How it works */}
-        <div className="mt-6 flex items-start gap-2.5 rounded-xl border border-white/[0.05] bg-white/[0.02] px-4 py-3">
-          <Info size={13} className="text-white/25 flex-shrink-0 mt-0.5" />
-          <p className="text-[11px] text-white/30 leading-relaxed">
-            Checks for new comments automatically every 5 minutes on posts from the last {POST_WINDOW_DAYS} days. Each comment gets at most one reply —
-            keyword rules win over catch-alls. Your own comments and threads you already answered are skipped. To stay clear of spam filters,
-            Vybe sends at most {MAX_REPLIES_PER_RUN} replies per check and {MAX_REPLIES_PER_DAY} per day per account.
-          </p>
+          ))}
+          {full.map((a) => <p key={a.id} className="rounded-xl border border-white/10 bg-white/[0.04] px-4 py-3 text-[13px] text-white/70">{at(a.username)} reached {MAX_REPLIES_PER_DAY} replies in 24 hours. Replies continue as soon as there&apos;s room.</p>)}
         </div>
+
+        {state === "loading" ? (
+          <div aria-label="Loading" className="space-y-4 animate-pulse"><div className="h-28 rounded-2xl bg-white/[0.04]" /><div className="h-56 rounded-2xl bg-white/[0.04]" /></div>
+        ) : state === "error" ? (
+          <div role="alert" className="bg-d12 border border-white/[0.06] rounded-2xl px-6 py-14 text-center">
+            <AlertCircle size={24} className="mx-auto text-amber-300 mb-3" />
+            <p className="text-sm text-white/65">Your rules couldn&apos;t be loaded. They&apos;re still saved and still running.</p>
+            <button type="button" onClick={() => { setState("loading"); void load(); }} className="mt-4 px-4 py-2 rounded-lg border border-white/10 bg-white/[0.06] hover:bg-white/[0.1] text-[13px] font-semibold">Try again</button>
+          </div>
+        ) : (
+          <>
+            {form && (
+              <RuleForm key={form.key} accounts={accounts} editing={form.editing} start={form.start} onCancel={() => setForm(null)}
+                onSaved={() => { setMessage({ ok: true, text: form.editing ? "Changes saved." : "The rule is on. New comments get a reply on the next check." }); setForm(null); void load(); }} />
+            )}
+
+            {rules.length === 0 ? !form && (
+              <section className="bg-d12 border border-white/[0.06] rounded-2xl px-4 sm:px-6 py-8">
+                <MessageSquare size={26} className="mx-auto text-white/20 mb-3" />
+                <h2 className="text-center text-[15px] font-semibold text-white/80">{canStart ? "Start with one of these" : "Connect YouTube or Instagram first"}</h2>
+                <p className="text-center text-[13px] text-white/45 mt-1 mb-5">{canStart ? "You can change everything before it's turned on." : "Vybe answers comments on the posts it published there."}</p>
+                {canStart ? (
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                    {PRESETS.map((p) => (
+                      <button key={p.name} type="button" onClick={() => open(null, p.draft)} className="flex flex-col justify-start text-left rounded-xl border border-white/[0.09] hover:border-violet-500/50 bg-white/[0.02] p-4">
+                        <span className="block text-[13px] font-semibold text-white/85">{p.name}</span><span className="block text-[12px] text-white/45 mt-0.5">{p.about}</span>
+                        <span className="block text-[12px] text-white/60 mt-3 break-words">“{renderReply(p.draft.variants[0], { name: "sarah" })}”</span>
+                      </button>
+                    ))}
+                    <button type="button" onClick={() => open(null, BLANK)} className="sm:col-span-3 text-[13px] font-medium text-violet-300 hover:text-violet-200 py-1">Write your own</button>
+                  </div>
+                ) : <p className="text-center"><Link href="/accounts" className="inline-block px-4 py-2 rounded-lg bg-violet-600 hover:bg-violet-500 text-[13px] font-semibold text-[#fff]">Open Accounts</Link></p>}
+              </section>
+            ) : (
+              <>
+                <section aria-label="Rules" className="bg-d12 border border-white/[0.06] rounded-2xl overflow-hidden mb-5">
+                  <ul>
+                    {rules.map((r) => (
+                      <RuleRow key={r.id} rule={r} unused={unused.has(r.id)} onEdit={() => open(r, draftOf(r))}
+                        onToggle={() => change(r, "PATCH", { isActive: !r.isActive }, `The rule is still ${r.isActive ? "on" : "off"}. Check your connection and try again.`)}
+                        onDelete={() => change(r, "DELETE", {}, "The rule wasn't deleted. Check your connection and try again.")} />
+                    ))}
+                  </ul>
+                </section>
+                {active.length > 0 && <Tester rules={active} />}
+              </>
+            )}
+            <History replies={replies} />
+
+            <details className="mt-5 text-[13px] text-white/50">
+              <summary className="cursor-pointer text-white/60 hover:text-white/80 w-fit">How replies work</summary>
+              <ul className="mt-2 space-y-1 list-disc pl-5 leading-relaxed">
+                <li>Vybe checks for new comments by itself, on posts it published in the last {POST_WINDOW_DAYS} days.</li>
+                <li>Each comment gets one reply at most, and each person one per video.</li>
+                <li>If a comment has one of a rule&apos;s “stay silent” words, nobody answers it.</li>
+                <li>Rules with words go first. A rule for every comment answers the rest.</li>
+                <li>Your own comments, threads you already answered, and comments older than {MAX_COMMENT_AGE_HOURS} hours are skipped.</li>
+                <li>Each account sends up to {MAX_REPLIES_PER_DAY} replies in 24 hours, so platforms don&apos;t flag it as spam.</li>
+              </ul>
+            </details>
+          </>
+        )}
       </div>
     </div>
   );

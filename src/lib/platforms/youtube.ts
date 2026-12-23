@@ -191,38 +191,53 @@ export async function uploadVideo(
   return uploadRes.data.id as string;
 }
 
-export async function getVideoComments(accessToken: string, videoId: string) {
-  const res = await axios.get(`${YT_BASE}/commentThreads`, {
-    params: { part: "snippet,replies", videoId, maxResults: "100", order: "time", textFormat: "plainText" },
-    headers: { Authorization: `Bearer ${accessToken}` },
-  });
+type YTSnippet = {
+  textDisplay: string; textOriginal?: string; authorDisplayName: string; publishedAt: string;
+  authorChannelId?: { value: string }; videoId?: string;
+};
+type YTCommentThread = {
+  snippet: { videoId?: string; topLevelComment: { id: string; snippet: YTSnippet }; canReply: boolean };
+  replies?: { comments: { snippet: YTSnippet }[] };
+};
 
-  type YTSnippet = {
-    textDisplay: string; textOriginal?: string; authorDisplayName: string; publishedAt: string;
-    authorChannelId?: { value: string };
-  };
-  type YTCommentThread = {
-    snippet: {
-      topLevelComment: { id: string; snippet: YTSnippet };
-      canReply: boolean;
-      totalReplyCount?: number;
-    };
-    replies?: { comments: { snippet: YTSnippet }[] };
-  };
+const COMMENT_PAGES = 5;
 
-  return (res.data.items ?? []).map((item: YTCommentThread) => {
-    const top = item.snippet.topLevelComment.snippet;
-    return {
-      threadId: item.snippet.topLevelComment.id,
-      text: top.textOriginal ?? top.textDisplay,
-      author: top.authorDisplayName,
-      authorChannelId: top.authorChannelId?.value ?? null,
-      publishedAt: top.publishedAt,
-      canReply: item.snippet.canReply,
-      /** Channel ids that already replied in this thread (first few replies only). */
-      replyAuthorIds: (item.replies?.comments ?? []).map((c) => c.snippet.authorChannelId?.value).filter(Boolean) as string[],
-    };
-  });
+/**
+ * The newest comments on all of a channel's videos, back to `since`. One
+ * request (1 quota unit) instead of one per video; the daily quota is shared by
+ * every Vybe user. `complete` is false when there were more than 500.
+ */
+export async function getChannelComments(accessToken: string, channelId: string, since: number) {
+  const threads: YTCommentThread[] = [];
+  let pageToken: string | undefined, complete = false;
+  for (let page = 0; page < COMMENT_PAGES && !complete; page++) {
+    const res = await axios.get<{ items?: YTCommentThread[]; nextPageToken?: string }>(`${YT_BASE}/commentThreads`, {
+      params: { part: "snippet,replies", allThreadsRelatedToChannelId: channelId, maxResults: 100, order: "time", textFormat: "plainText", ...(pageToken ? { pageToken } : {}) },
+      headers: { Authorization: `Bearer ${accessToken}` },
+    });
+    const items = res.data.items ?? [];
+    threads.push(...items);
+    pageToken = res.data.nextPageToken;
+    const last = items[items.length - 1];
+    complete = !pageToken || !last || Date.parse(last.snippet.topLevelComment.snippet.publishedAt) < since;
+  }
+  return {
+    complete,
+    comments: threads.map(({ snippet, replies }) => {
+      const top = snippet.topLevelComment.snippet;
+      return {
+        videoId: snippet.videoId ?? top.videoId ?? "",
+        threadId: snippet.topLevelComment.id,
+        text: top.textOriginal ?? top.textDisplay,
+        author: top.authorDisplayName,
+        authorChannelId: top.authorChannelId?.value ?? null,
+        publishedAt: top.publishedAt,
+        canReply: snippet.canReply,
+        /** Channel ids that already replied in this thread (first few replies only). */
+        replyAuthorIds: (replies?.comments ?? []).map((c) => c.snippet.authorChannelId?.value).filter(Boolean) as string[],
+      };
+    }),
+  };
 }
 
 export async function replyToComment(accessToken: string, parentId: string, text: string) {

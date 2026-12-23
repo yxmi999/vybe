@@ -13,6 +13,7 @@
     "bench:detection": "tsx --env-file=.env.local scripts/bench-detection.ts",
     "test:accounts": "tsx scripts/test-accounts.ts",
     "test:analytics": "tsx scripts/test-analytics.ts",
+    "test:auto-respond": "tsx scripts/test-auto-respond.ts",
     "test:auto-pilot": "tsx scripts/test-auto-pilot.ts",
     "test:render": "tsx scripts/test-render.ts",
     "test:affiliate": "tsx scripts/test-affiliate.ts",

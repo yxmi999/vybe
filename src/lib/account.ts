@@ -43,7 +43,7 @@ export async function exportUserData(userId: number) {
   const [user] = await rows("SELECT * FROM users WHERE id = ?", userId);
   if (!user) return null;
 
-  const [accounts, posts, analytics, autoResponses, accountStats, campaigns, todos, clips, autoPilots, clipStyles, jobs, sessions] =
+  const [accounts, posts, analytics, autoResponses, accountStats, campaigns, todos, clips, autoPilots, clipStyles, jobs, sessions, replyLog] =
     await Promise.all([
       rows("SELECT * FROM accounts WHERE user_id = ?", userId),
       rows(`SELECT * FROM posts WHERE account_id IN (${ACCOUNT_IDS}) ORDER BY scheduled_at`, userId),
@@ -57,6 +57,7 @@ export async function exportUserData(userId: number) {
       rows("SELECT * FROM clip_styles WHERE user_id = ?", userId),
       rows("SELECT id, type, status, error, created_at, updated_at FROM jobs WHERE user_id = ?", userId),
       rows("SELECT device_id, created_at, expires_at, revoked_at FROM refresh_tokens WHERE user_id = ?", userId),
+      rows(`SELECT * FROM auto_response_log WHERE account_id IN (${ACCOUNT_IDS}) ORDER BY id`, userId),
     ]);
 
   return {
@@ -70,6 +71,7 @@ export async function exportUserData(userId: number) {
     posts: scrub(posts),
     postAnalytics: scrub(analytics),
     autoResponses: scrub(autoResponses),
+    autoReplyHistory: scrub(replyLog),
     accountStats: scrub(accountStats),
     campaigns: scrub(campaigns),
     todos: scrub(todos),
@@ -127,6 +129,7 @@ export async function deleteUserAccount(userId: number): Promise<{ filesDeleted:
   await client.batch([
     { sql: `DELETE FROM analytics WHERE post_id IN (${POST_IDS})`, args },
     { sql: `DELETE FROM posts WHERE account_id IN (${ACCOUNT_IDS})`, args },
+    { sql: `DELETE FROM auto_response_log WHERE account_id IN (${ACCOUNT_IDS})`, args },
     { sql: `DELETE FROM auto_responses WHERE account_id IN (${ACCOUNT_IDS})`, args },
     { sql: `DELETE FROM account_stats WHERE account_id IN (${ACCOUNT_IDS})`, args },
     { sql: "DELETE FROM auto_pilots WHERE user_id = ?", args },

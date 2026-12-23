@@ -2,7 +2,7 @@ import { NextResponse } from "next/server";
 import { runAutoResponder } from "@/lib/auto-responder";
 import { getServerSession } from "@/lib/auth";
 
-// "Run now" on the Auto-Respond page — only this user's rules. The cron runs
+// "Check now" on the Auto-Respond page — only this user's rules. The cron runs
 // everyone's via /api/scheduler.
 export const maxDuration = 120;
 
@@ -14,6 +14,7 @@ export async function POST() {
     const result = await runAutoResponder({ userId: session.userId });
     return NextResponse.json({ ok: true, ...result });
   } catch (err) {
-    return NextResponse.json({ error: err instanceof Error ? err.message : String(err) }, { status: 500 });
+    console.error("[auto-respond]", err);
+    return NextResponse.json({ error: "The check couldn't run. Try again in a moment." }, { status: 500 });
   }
 }

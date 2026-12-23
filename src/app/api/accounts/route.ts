@@ -82,5 +82,7 @@ export async function PATCH(req: NextRequest) {
     : and(eq(accounts.id, id), eq(accounts.userId, session.userId));
   const changed = await db.update(accounts).set({ isActive: !!isActive }).where(where).returning({ id: accounts.id });
   if (!changed.length) return NextResponse.json({ error: isActive ? "This account is disconnected. Reconnect it to use it again." : "Account not found" }, { status: 409 });
+  // Comments from while it was paused stay unanswered.
+  if (isActive) await db.update(autoResponses).set({ lastCheckedAt: new Date().toISOString() }).where(eq(autoResponses.accountId, id));
   return NextResponse.json({ ok: true });
 }
