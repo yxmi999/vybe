@@ -14,14 +14,14 @@ import { pickCaptionEmojis } from "./caption-emojis";
 import type { Subtitle } from "./timeline";
 import { detectFacecamInVideo, facecamAvailable } from "./facecam";
 import { outputDims, fitSplitToFacecam, panelForGameplay, splitCropRect, splitSlots } from "./clip-filters";
-import { eq, and, lte, or, isNull, asc, inArray } from "drizzle-orm";
+import { eq, and, lt, lte, or, isNull, asc, inArray } from "drizzle-orm";
 import { randomUUID } from "crypto";
 import { parseTargets, fitCaption, VIDEO_PLATFORMS, MAX_TARGETS, clampOffset, type PostTarget } from "./post-targets";
 import { getArchiveVods, getLiveStatus, getTopClips, parseTwitchLogin } from "./twitch-gql";
 import { scanTwitchVodHighlights } from "./twitch-highlights";
 import { lift } from "./chat-highlights";
 import { extractTwitchVodSection, extractKickVodSection, extractKickClip, type VodSection } from "./vod-extract";
-import { getKickVods, getKickTopClips, parseKickSlug, KickBlockedError } from "./kick";
+import { getKickVods, getKickTopClips, parseKickSlug } from "./kick";
 import { scanKickVodHighlights } from "./kick-highlights";
 import { renderClip, type RenderClipInput } from "./clip-render";
 import { resolveStyle } from "./style-store";
@@ -64,6 +64,8 @@ export type RunResult = {
   skipped?: string;     // reason if nothing was produced
   error?: string;
   vodId?: string;
+  note?: string;        // plain-words outcome, also saved on the pilot
+  busy?: boolean;       // another run of this pilot was already going
 };
 
 // ─── Scheduling helpers ──────────────────────────────────────────────────────
@@ -86,39 +88,86 @@ function eligibleDay(weekday: number, cadence: string, days: number[]): boolean 
 // Post times ("18:00") and weekdays are the user's wall clock in `tz` — the
 // server itself runs in UTC, so everything is converted via lib/timezone.
 
-/** Next datetime the engine should scan this pilot again (the watcher interval). */
-export function nextScanAt(from: Date, cadence: string, days: number[], postTimes: string[], tz = "UTC"): string {
-  const zone = safeTimeZone(tz);
-  const [h, m] = (postTimes[0] ?? "12:00").split(":").map(Number);
-  const today = zonedParts(from, zone);
-  for (let i = 1; i <= 14; i++) {
-    const d = zonedTimeToUtc(today.year, today.month, today.day + i, h || 0, m || 0, zone);
-    const local = zonedParts(d, zone);
-    if (eligibleDay(weekdayOf(local.year, local.month, local.day), cadence, days)) return d.toISOString();
-  }
-  return zonedTimeToUtc(today.year, today.month, today.day + 1, h || 0, m || 0, zone).toISOString();
+// Look for new streams this long before the day's first post time, so clips are
+// cut and rendered by then. (Checking AT the post time meant the first free
+// slot was always the next day's.) Generous because the cron fires late.
+const SCAN_LEAD_MS = 120 * 60_000;
+// A check this close ahead is already covered by the run that just happened.
+const MIN_SCAN_GAP_MS = 30 * 60_000;
+
+/** The user's post times, earliest first, without duplicates. */
+function sortedTimes(postTimes: string[]): [number, number][] {
+  const mins = (postTimes.length ? postTimes : ["12:00"]).map((t) => {
+    const [h, m] = t.split(":").map(Number);
+    return (h || 0) * 60 + (m || 0);
+  });
+  return [...new Set(mins)].sort((a, b) => a - b).map((v) => [Math.floor(v / 60), v % 60]);
 }
 
-/** Upcoming release slots for `count` produced clips, at the user's post times in `tz`. */
-export function slotsForClips(from: Date, count: number, postTimes: string[], tz = "UTC"): string[] {
+/** Next datetime the engine should check this pilot's channel again. */
+export function nextScanAt(from: Date, cadence: string, days: number[], postTimes: string[], tz = "UTC"): string {
   const zone = safeTimeZone(tz);
-  const times = postTimes.length ? postTimes : ["12:00"];
+  const [h, m] = sortedTimes(postTimes)[0];
   const today = zonedParts(from, zone);
-  const out: string[] = [];
-  for (let day = 0; day <= 30 && out.length < count; day++) {
-    for (const t of times) {
-      if (out.length >= count) break;
-      const [h, m] = t.split(":").map(Number);
-      const d = zonedTimeToUtc(today.year, today.month, today.day + day, h || 0, m || 0, zone);
-      if (d.getTime() > from.getTime()) out.push(d.toISOString());
+  for (let i = 0; i <= 14; i++) {
+    const post = zonedTimeToUtc(today.year, today.month, today.day + i, h, m, zone);
+    const local = zonedParts(post, zone);
+    const scan = post.getTime() - SCAN_LEAD_MS;
+    if (scan > from.getTime() + MIN_SCAN_GAP_MS && eligibleDay(weekdayOf(local.year, local.month, local.day), cadence, days)) {
+      return new Date(scan).toISOString();
     }
   }
-  while (out.length < count) {
-    const base = out.length ? new Date(out[out.length - 1]) : new Date(from);
-    base.setHours(base.getHours() + 1);
-    out.push(base.toISOString());
+  return new Date(from.getTime() + 86_400_000).toISOString();
+}
+
+// How many days of post times to fill before going out between them instead.
+const SLOT_DAYS = 7;
+
+/**
+ * Upcoming release slots for `count` clips: the next free post times in `tz`.
+ * `isTaken` says a time already has a post. Once a week of post times is full,
+ * extra clips go out on the hour(s) after them, so nothing piles onto one
+ * minute and nothing waits for weeks.
+ */
+export function slotsForClips(
+  from: Date, count: number, postTimes: string[], tz = "UTC", isTaken: (ms: number) => boolean = () => false,
+): string[] {
+  const zone = safeTimeZone(tz);
+  const times = sortedTimes(postTimes);
+  const today = zonedParts(from, zone);
+  const used = new Set<number>();
+  for (let extra = 0; extra < 24 && used.size < count; extra++) {
+    for (let day = 0; day < SLOT_DAYS && used.size < count; day++) {
+      for (const [h, m] of times) {
+        if (used.size >= count) break;
+        const ms = zonedTimeToUtc(today.year, today.month, today.day + day, h, m, zone).getTime() + extra * 3_600_000;
+        if (ms > from.getTime() && !used.has(ms) && !isTaken(ms)) used.add(ms);
+      }
+    }
   }
-  return out;
+  const out = [...used].sort((a, b) => a - b);
+  while (out.length < count) out.push((out[out.length - 1] ?? from.getTime()) + 3_600_000);
+  return out.map((ms) => new Date(ms).toISOString());
+}
+
+/** The next `count` post times with nothing else going out on those accounts. */
+export async function freeSlots(
+  pilot: Pick<AutoPilot, "postTimes" | "timezone">, targets: PostTarget[], count: number, from = new Date(),
+): Promise<string[]> {
+  const ids = targets.map((t) => t.accountId);
+  const rows = ids.length
+    ? await db.select({ accountId: posts.accountId, at: posts.scheduledAt }).from(posts)
+        .where(and(inArray(posts.accountId, ids), inArray(posts.status, ["scheduled", "publishing"])))
+    : [];
+  const busy = rows.map((r) => ({ accountId: r.accountId, ms: Date.parse(r.at) }));
+  const taken = (ms: number) => targets.some((t) =>
+    busy.some((b) => b.accountId === t.accountId && Math.abs(b.ms - (ms + t.offsetMin * 60_000)) < 10 * 60_000));
+  return slotsForClips(from, count, parseJsonArray<string>(pilot.postTimes, ["12:00"]), pilot.timezone ?? "UTC", taken);
+}
+
+/** When a reviewed clip goes out by default: right away for live clips, else the next free post time. */
+export async function releaseTimeFor(pilot: AutoPilot, targets: PostTarget[]): Promise<string> {
+  return pilot.liveMode ? new Date().toISOString() : (await freeSlots(pilot, targets, 1))[0];
 }
 
 // ─── Core: run one pilot ─────────────────────────────────────────────────────
@@ -191,7 +240,7 @@ export async function loadContext(pilot: AutoPilot, channelName: string): Promis
     : [];
   // Disconnected accounts simply drop out; the rest still get the clip.
   const targets = wanted
-    .map((t) => ({ account: rows.find((a) => a.id === t.accountId), offsetMin: t.offsetMin }))
+    .map((t) => ({ account: rows.find((a) => a.id === t.accountId && a.isActive !== false), offsetMin: t.offsetMin }))
     .filter((t): t is { account: Account; offsetMin: number } => !!t.account);
   return { pilot, tmpl, style, targets, channelName };
 }
@@ -203,6 +252,8 @@ export async function loadContext(pilot: AutoPilot, channelName: string): Promis
  */
 export async function produceClip(ctx: PilotContext, job: ClipJob): Promise<{ postId: number; url: string; ai: ViralityResult | null; autoPost: boolean }> {
   const { pilot, tmpl, style, targets, channelName } = ctx;
+  // A post without an account shows up nowhere, yet would still cost a clip.
+  if (targets.length === 0) throw new Error(NO_ACCOUNT);
   const m = job.moment;
   const src = sourceOf(pilot);
   const start = job.section ? 0 : Math.max(0, m.t - SECTION_PAD_BEFORE);
@@ -441,16 +492,15 @@ export async function produceClip(ctx: PilotContext, job: ClipJob): Promise<{ po
   const release = new Date(autoPost ? job.releaseAt : Date.now()).getTime();
   // One row per target account. They share a group id so review/approve and
   // the dashboard treat them as one clip going out everywhere.
-  const fanout = targets.length ? targets : [{ account: undefined, offsetMin: 0 }];
-  const groupId = fanout.length > 1 ? randomUUID() : null;
-  const inserted = await db.insert(posts).values(fanout.map(({ account, offsetMin }) => {
-    const platform = account?.platform ?? "youtube";
+  const groupId = targets.length > 1 ? randomUUID() : null;
+  const inserted = await db.insert(posts).values(targets.map(({ account, offsetMin }) => {
+    const platform = account.platform;
     // X has a tight limit: keep the title + credit rather than a cut-off AI paragraph.
     const content = platform === "twitter"
       ? fitCaption(`${postTitle}\n\n🎥 ${link}`, platform)
       : fitCaption(fullContent, platform);
     return {
-      accountId: account?.id ?? null,
+      accountId: account.id,
       platform,
       content,
       mediaUrls: JSON.stringify([url]),
@@ -465,23 +515,66 @@ export async function produceClip(ctx: PilotContext, job: ClipJob): Promise<{ po
   return { postId: row.id, url, ai, autoPost };
 }
 
-// Plan + monthly clip quota — re-checked every run so a long-lived schedule
-// can't overspend after an upgrade/downgrade or month rollover.
-async function quotaGate(pilot: AutoPilot) {
+const NO_ACCOUNT = "None of this pilot's accounts are connected. Reconnect one, or edit the pilot and pick another.";
+
+// Plan, monthly clip quota and somewhere to post — re-checked every run so a
+// long-lived schedule can't overspend after a downgrade or month rollover.
+async function runGate(pilot: AutoPilot) {
   const plan = await getUserPlan(pilot.userId!);
   const quota = await checkAutoClipQuota(pilot.userId!);
   if (!quota.enabled) return { ok: false as const, error: "Auto-Pilot is not available on the current plan.", skipped: "plan does not allow auto-pilot" };
   if (quota.remaining <= 0) return { ok: false as const, error: `Monthly cap reached (${quota.used}/${quota.limit} clips).`, skipped: "monthly cap reached" };
+  const ids = parseTargets(pilot.targets, pilot.targetAccountId).map((t) => t.accountId);
+  const connected = ids.length
+    ? await db.select({ id: accounts.id, isActive: accounts.isActive }).from(accounts)
+        .where(and(eq(accounts.userId, pilot.userId!), inArray(accounts.id, ids)))
+    : [];
+  if (!connected.some((a) => a.isActive !== false)) return { ok: false as const, error: NO_ACCOUNT, skipped: "no connected account" };
   return { ok: true as const, plan, remaining: quota.remaining };
 }
 
 // deadline (epoch ms): no new clip render starts after it, so one invocation
 // finishes (and saves its bookkeeping) inside the function's time limit.
-// Moments left over are picked up by the next run.
+// Moments left over are picked up by a follow-up run a few minutes later.
 export type RunOpts = { deadline?: number };
 const outOfTime = (opts: RunOpts) => opts.deadline != null && Date.now() > opts.deadline;
 
+// The outside world, in one place so scripts/test-auto-pilot.ts can stand in for it.
+export const engine = {
+  getArchiveVods, getLiveStatus, getTopClips, scanTwitchVodHighlights,
+  getKickVods, getKickTopClips, scanKickVodHighlights, produceClip,
+};
+
+// A run can't outlive the 300s function limit, so an older claim was killed.
+const RUN_STALE_MS = 6 * 60_000;
+/** Is a run of this pilot going on right now? */
+export const isRunning = (p: Pick<AutoPilot, "runningSince">, now = Date.now()) =>
+  !!p.runningSince && now - Date.parse(p.runningSince) < RUN_STALE_MS;
+
 export async function runOneAutoPilot(pilot: AutoPilot, opts: RunOpts = {}): Promise<RunResult> {
+  await ensureAutoPilotColumns();
+  // One run at a time: "Run now" during a scheduled run would clip the same
+  // moments twice. nextRunAt moves ahead too, so a run that gets killed is
+  // retried later rather than straight away, over and over.
+  const now = Date.now();
+  const claimed = await db.update(autoPilots)
+    .set({ runningSince: new Date(now).toISOString(), nextRunAt: new Date(now + 30 * 60_000).toISOString() })
+    .where(and(
+      eq(autoPilots.id, pilot.id),
+      or(isNull(autoPilots.runningSince), lt(autoPilots.runningSince, new Date(now - RUN_STALE_MS).toISOString())),
+    ))
+    .returning();
+  if (claimed.length === 0) {
+    return { pilotId: pilot.id, produced: 0, busy: true, skipped: "already running", note: "This pilot is already clipping." };
+  }
+  try {
+    return await dispatch(claimed[0], opts);
+  } finally {
+    await db.update(autoPilots).set({ runningSince: null }).where(eq(autoPilots.id, pilot.id)).catch(() => {});
+  }
+}
+
+async function dispatch(pilot: AutoPilot, opts: RunOpts): Promise<RunResult> {
   if (pilot.platform === "kick") {
     // Live mode is Twitch-only (it follows Twitch's live-recording VOD); a
     // Kick pilot clips each finished stream, or the channel's top clips.
@@ -494,6 +587,41 @@ export async function runOneAutoPilot(pilot: AutoPilot, opts: RunOpts = {}): Pro
   return pilot.liveMode ? runLivePass(pilot, opts) : runScheduledPass(pilot, opts);
 }
 
+/** Bookkeeping shared by every non-live pass: save the outcome, report it. */
+async function finish(pilot: AutoPilot, r: Omit<RunResult, "pilotId" | "note">, o: RunOutcome): Promise<RunResult> {
+  const text = await markRun(pilot, o);
+  return { pilotId: pilot.id, ...r, note: text };
+}
+const quoted = (t: string) => `“${t.length > 60 ? `${t.slice(0, 59).trimEnd()}…` : t}”`;
+const clipsText = (n: number) => `${n} clip${n === 1 ? "" : "s"}`;
+/** "2 scheduled, 1 waiting for your review" */
+function madeText(produced: number, scheduled: number): string {
+  const review = produced - scheduled;
+  return [scheduled && `${scheduled} scheduled`, review && `${review} waiting for your review`].filter(Boolean).join(", ");
+}
+
+type Produced = { produced: number; scheduled: number; leftover: number };
+/**
+ * Make each job's clip, handing the next free post time to the ones that
+ * auto-post. One bad moment doesn't sink the run; running out of time leaves
+ * the rest (`leftover`) for a follow-up run.
+ */
+async function produceAll(ctx: PilotContext, jobs: Omit<ClipJob, "releaseAt">[], opts: RunOpts): Promise<Produced> {
+  const slots = await freeSlots(ctx.pilot, ctx.targets.map((t) => ({ accountId: t.account.id, offsetMin: t.offsetMin })), jobs.length);
+  let produced = 0, scheduled = 0;
+  for (let i = 0; i < jobs.length; i++) {
+    if (outOfTime(opts)) return { produced, scheduled, leftover: jobs.length - i };
+    try {
+      const made = await engine.produceClip(ctx, { ...jobs[i], releaseAt: slots[scheduled] });
+      produced++;
+      if (made.autoPost) scheduled++;
+    } catch (err) {
+      console.error(`[auto-pilot] pilot ${ctx.pilot.id} clip ${i} (${jobs[i].vodId} @${jobs[i].moment.t}s) failed:`, err);
+    }
+  }
+  return { produced, scheduled, leftover: 0 };
+}
+
 // ── Top clips: the channel's most-viewed Twitch clips of the last 24h / 7d ──
 //
 // Viewers already picked these moments (and the view count ranks them), so no
@@ -504,7 +632,7 @@ export async function runOneAutoPilot(pilot: AutoPilot, opts: RunOpts = {}): Pro
 // pilot already produced.
 const TOP_CLIPS_FETCH = 40;
 const TOP_CLIP_LEAD_IN = 3;          // seconds kept before the clip's own start
-const TOP_CLIP_OVERLAP_SEC = 45;     // two clips this close in one VOD = the same moment
+const SAME_MOMENT_SEC = 45;          // two clips this close in one VOD = the same moment
 
 async function usedMoments(pilotId: number): Promise<{ clipIds: Set<string>; moments: { vodId: string; t: number }[] }> {
   const res = await client.execute({
@@ -523,34 +651,38 @@ async function usedMoments(pilotId: number): Promise<{ clipIds: Set<string>; mom
   return { clipIds, moments };
 }
 
+/** Shared end of both top-clips passes. */
+async function finishTopClips(pilot: AutoPilot, made: Produced): Promise<RunResult> {
+  const { produced, scheduled, leftover } = made;
+  if (produced === 0) {
+    return finish(pilot, { produced }, { failed: true, error: "The clips failed to render." });
+  }
+  return finish(pilot, { produced }, {
+    note: `Made ${clipsText(produced)} from their top clips: ${madeText(produced, scheduled)}.${leftover ? ` ${leftover} more on the way.` : ""}`,
+    pendingClips: leftover, retryMin: leftover ? FOLLOW_UP_MIN : undefined,
+  });
+}
+
 async function runTopClipsPass(pilot: AutoPilot, opts: RunOpts): Promise<RunResult> {
   const now = new Date();
-  const result: RunResult = { pilotId: pilot.id, produced: 0 };
   try {
-    const gate = await quotaGate(pilot);
-    if (!gate.ok) {
-      await markRun(pilot, now, pilot.lastVodId ?? null, gate.error);
-      return { ...result, skipped: gate.skipped };
-    }
+    const gate = await runGate(pilot);
+    if (!gate.ok) return finish(pilot, { produced: 0, skipped: gate.skipped }, { error: gate.error });
     const login = parseTwitchLogin(pilot.channel);
     const windowDays = pilot.clipWindow === 7 ? 7 : 1;
-    const data = await getTopClips(login, windowDays, TOP_CLIPS_FETCH);
-    if (!data) {
-      await markRun(pilot, now, pilot.lastVodId ?? null, `No Twitch channel called "${login}".`);
-      return { ...result, skipped: "channel not found" };
-    }
+    const data = await engine.getTopClips(login, windowDays, TOP_CLIPS_FETCH);
+    if (!data) return finish(pilot, { produced: 0, skipped: "channel not found" }, { error: `No Twitch channel called "${login}".` });
     const since = now.getTime() - windowDays * 86_400_000;
+    const span = windowDays === 1 ? "24 hours" : "7 days";
     const inWindow = data.clips.filter((c) => Date.parse(c.created_at) >= since);
     if (inWindow.length === 0) {
-      await markRun(pilot, now, pilot.lastVodId ?? null, null);
-      return { ...result, skipped: `no clips in the last ${windowDays === 1 ? "24 hours" : "7 days"}` };
+      return finish(pilot, { produced: 0, skipped: `no clips in the last ${span}` }, { note: `Viewers made no clips in the last ${span}.` });
     }
 
-    const planCap = cappedClipsPerRun(gate.plan, pilot.clipsPerRun ?? 3);
-    const want = Math.min(planCap, gate.remaining, MAX_CLIPS_PER_INVOCATION);
+    const want = Math.min(clipsWanted(pilot, gate), pilot.pendingClips || Infinity);
     const used = await usedMoments(pilot.id);
     const taken = [...used.moments];
-    const overlaps = (vodId: string, t: number) => taken.some((m) => m.vodId === vodId && Math.abs(m.t - t) < TOP_CLIP_OVERLAP_SEC);
+    const overlaps = (vodId: string, t: number) => taken.some((m) => m.vodId === vodId && Math.abs(m.t - t) < SAME_MOMENT_SEC);
 
     // Most-viewed first (Twitch already ranks them); one clip per moment.
     const picks: { clip: (typeof inWindow)[number]; t: number }[] = [];
@@ -570,266 +702,228 @@ async function runTopClipsPass(pilot: AutoPilot, opts: RunOpts): Promise<RunResu
       const why = noVod > 0 && noVod === inWindow.filter((c) => !used.clipIds.has(c.id)).length
         ? "Their top clips have no VOD to cut from (VODs off, expired or subscriber-only)."
         : null;
-      await markRun(pilot, now, pilot.lastVodId ?? null, why);
-      return { ...result, skipped: why ?? "no new top clips" };
+      return finish(pilot, { produced: 0, skipped: why ?? "no new top clips" }, why ? { error: why } : { note: `No new top clips in the last ${span}.` });
     }
 
     const ctx = await loadContext(pilot, data.channel.displayName);
     const topViews = Math.max(1, picks[0].clip.view_count);
-    const slots = slotsForClips(now, picks.length, parseJsonArray<string>(pilot.postTimes, ["12:00"]), pilot.timezone ?? "UTC");
-    let produced = 0;
-    for (let i = 0; i < picks.length; i++) {
-      // Out of this invocation's time budget: the rest are picked up next run.
-      if (outOfTime(opts)) break;
-      const { clip, t } = picks[i];
-      try {
-        await produceClip(ctx, {
-          vodId: clip.vod_id!, vodTitle: clip.title, moment: { t, msgsPer5: 0 },
-          // Relative to this run's most-viewed clip.
-          confidence: Math.round((clip.view_count / topViews) * 100),
-          momentLift: NaN,
-          standsOut: true,   // viewers clipped it — a direct human vote
-          releaseAt: slots[i],
-          extraMeta: { twitchClipId: clip.id, twitchClipUrl: clip.url, twitchClipViews: clip.view_count, clippedBy: clip.creator_name },
-        });
-        produced++;
-      } catch (err) {
-        console.error(`[auto-pilot] pilot ${pilot.id} top clip ${clip.id} failed:`, err);
-      }
-    }
-    await markRun(pilot, now, pilot.lastVodId ?? null, produced === 0 ? "All clips failed to render — will retry next run." : null);
-    return { ...result, produced };
+    return finishTopClips(pilot, await produceAll(ctx, picks.map(({ clip, t }) => ({
+      vodId: clip.vod_id!, vodTitle: clip.title, moment: { t, msgsPer5: 0 },
+      // Relative to this run's most-viewed clip.
+      confidence: Math.round((clip.view_count / topViews) * 100),
+      momentLift: NaN,
+      standsOut: true,   // viewers clipped it — a direct human vote
+      extraMeta: { twitchClipId: clip.id, twitchClipUrl: clip.url, twitchClipViews: clip.view_count, clippedBy: clip.creator_name },
+    })), opts));
   } catch (err) {
-    const message = err instanceof Error ? err.message : String(err);
-    console.error(`[auto-pilot] pilot ${pilot.id} top-clips run error:`, message);
-    await markRun(pilot, now, pilot.lastVodId ?? null, message).catch(() => {});
-    return { ...result, error: message };
+    return crashed(pilot, err);
   }
 }
 
-// ── Scheduled: once per slot, clip the newest FINISHED stream ───────────────
+/** Clips this run may make: the pilot's setting, within plan, quota and time. */
+function clipsWanted(pilot: AutoPilot, gate: { plan: Awaited<ReturnType<typeof getUserPlan>>; remaining: number }): number {
+  return Math.min(cappedClipsPerRun(gate.plan, pilot.clipsPerRun ?? 3), gate.remaining, MAX_CLIPS_PER_INVOCATION);
+}
+
+/** A run that threw: retried shortly, since it's nearly always a passing outage. */
+async function crashed(pilot: AutoPilot, err: unknown): Promise<RunResult> {
+  const message = err instanceof Error ? err.message : String(err);
+  console.error(`[auto-pilot] pilot ${pilot.id} run error:`, message);
+  return finish(pilot, { produced: 0, error: message }, { failed: true, error: message })
+    .catch(() => ({ pilotId: pilot.id, produced: 0, error: message }));
+}
+
+// ── Scheduled: clip the newest FINISHED stream(s) ───────────────────────────
+
+type SourceVod = { uuid: string; title: string; startTime: string; durationSec: number; recording: boolean };
+const MIN_VOD_SEC = 300;
+// Streams started this close before the newest one are the same sitting (a
+// crash, a restart): each gets clipped, oldest first.
+const SAME_SITTING_MS = 18 * 3_600_000;
+// How often to look again while waiting for a broadcast to end.
+const STILL_LIVE_MIN = 60;
+// How soon to continue when a run stopped with work left.
+const FOLLOW_UP_MIN = 10;
+
+/**
+ * Which finished streams haven't been handled yet, oldest first.
+ *
+ * This goes by when the last handled stream STARTED, not by when the pilot last
+ * ran: a run that finds the creator still live must not make that very stream
+ * look old once it ends.
+ */
+export function pendingStreams<V extends SourceVod>(pilot: AutoPilot, vods: V[]): V[] {
+  const finished = vods.filter((v) => !v.recording && v.durationSec >= MIN_VOD_SEC)
+    .sort((a, b) => Date.parse(b.startTime) - Date.parse(a.startTime));
+  const last = vods.find((v) => v.uuid === pilot.lastVodId);
+  let handledTo = Math.max(pilot.lastVodAt ? Date.parse(pilot.lastVodAt) : 0, last ? Date.parse(last.startTime) : 0) || null;
+  // Pilots from before lastVodAt whose last VOD has since expired: the run time
+  // is all there is to go by, with room for a stream that was on at the time.
+  if (handledTo == null && pilot.lastVodId && pilot.lastRunAt) handledTo = Date.parse(pilot.lastRunAt) - 48 * 3_600_000;
+  // First run: take the newest finished stream so the pilot does something
+  // right away instead of waiting for the next one.
+  if (handledTo == null) return finished.slice(0, 1);
+  const since = handledTo;
+  const fresh = finished.filter((v) => v.uuid !== pilot.lastVodId && Date.parse(v.startTime) > since);
+  const newest = fresh[0] ? Date.parse(fresh[0].startTime) : 0;
+  return fresh.filter((v) => newest - Date.parse(v.startTime) < SAME_SITTING_MS).reverse();
+}
+
+type StreamScan = Awaited<ReturnType<typeof scanTwitchVodHighlights>>;
+
+/**
+ * Clip one stream (or `range` of it) and save the outcome. `partial`: it's a
+ * marathon that's still going, so only the offset advances.
+ */
+async function clipStream(pilot: AutoPilot, opts: RunOpts, a: {
+  vod: SourceVod; channelName: string; want: number; moreStreams: boolean;
+  range?: { from: number; to: number }; partial?: boolean;
+  scan: (count: number) => Promise<StreamScan>;
+}): Promise<RunResult> {
+  const { vod, range } = a;
+  const name = quoted(vod.title);
+  // What marks this (part of the) stream as handled.
+  const done: Partial<RunOutcome> = a.partial
+    ? { patch: { liveVodId: vod.uuid, liveOffset: range!.to } }
+    : { done: vod };
+  const next = a.moreStreams ? FOLLOW_UP_MIN : undefined;
+
+  // Clips an earlier run already made from it (that run ran out of time).
+  const made = (await usedMoments(pilot.id)).moments
+    .filter((m) => m.vodId === vod.uuid && (!range || (m.t >= range.from && m.t <= range.to)));
+  const left = a.want - made.length;
+  if (left <= 0) {
+    return finish(pilot, { produced: 0, vodId: vod.uuid, skipped: "stream already clipped" }, { note: `${name} is already clipped.`, retryMin: next, ...done });
+  }
+
+  const scan = await a.scan(a.want);
+  if (!scan.ok) {
+    // 5xx: chat replay or the site is having trouble, worth another try.
+    // Anything else won't change (too short, no chat): move on.
+    return scan.status >= 500
+      ? finish(pilot, { produced: 0, vodId: vod.uuid, skipped: scan.error }, { failed: true, error: `Couldn't scan ${name}: ${scan.error}`, giveUp: { name, ...done } })
+      : finish(pilot, { produced: 0, vodId: vod.uuid, skipped: scan.error }, { error: `Skipped ${name}: ${scan.error}`, retryMin: next, ...done });
+  }
+  const moments = scan.moments
+    .filter((m) => !made.some((u) => Math.abs(u.t - m.t) < SAME_MOMENT_SEC)).slice(0, left);
+  if (moments.length === 0) {
+    return finish(pilot, { produced: 0, vodId: vod.uuid, skipped: "no highlights" }, { note: `No standout moments in ${name}.`, retryMin: next, ...done });
+  }
+
+  // Confidence = relative match strength within this batch (top moment = 100).
+  const maxScore = Math.max(...scan.moments.map((m) => m.score), 1);
+  const ctx = await loadContext(pilot, a.channelName);
+  const { produced, scheduled, leftover } = await produceAll(ctx, moments.map((m) => {
+    // How far this moment spikes above the VOD's normal chat level — an
+    // absolute check, unlike confidence which is only relative to this batch.
+    const momentLift = lift(m.msgsPer5, scan.baselineMsgsPer5);
+    return {
+      vodId: vod.uuid, vodTitle: vod.title, moment: m,
+      confidence: Math.round((m.score / maxScore) * 100),
+      momentLift,
+      // A genuine spike over baseline, OR chat explicitly asking to clip
+      // it — a "!clip" is a direct human vote, so it clears the bar even
+      // when the raw chat-rate lift is only marginal.
+      standsOut: (m.msgsPer5 > 0 && momentLift >= MIN_AUTOPOST_LIFT) || !!m.clipRequested,
+    };
+  }), opts);
+
+  if (produced === 0) {
+    // Everything failed (CDN hiccup, render crash…), or scanning used up the
+    // time: the stream isn't done, so try it again.
+    return finish(pilot, { produced, vodId: vod.uuid }, {
+      failed: true, error: leftover ? `Ran out of time on ${name}.` : `The clips from ${name} failed to render.`, giveUp: { name, ...done },
+    });
+  }
+  const text = `Made ${clipsText(produced)} from ${name}: ${madeText(produced, scheduled)}.`;
+  return leftover
+    ? finish(pilot, { produced, vodId: vod.uuid }, { note: `${text} ${leftover} more on the way.`, retryMin: FOLLOW_UP_MIN })
+    : finish(pilot, { produced, vodId: vod.uuid }, { note: text, retryMin: next, ...done });
+}
+
+/** Nothing finished to clip: say why, and look again soon if they're live. */
+function nothingNew(pilot: AutoPilot, live: boolean): Promise<RunResult> {
+  return live
+    ? finish(pilot, { produced: 0, skipped: "stream still live — waiting for it to end" }, { note: "They're live right now. This stream gets clipped once it ends.", retryMin: STILL_LIVE_MIN })
+    : finish(pilot, { produced: 0, skipped: "no new vod" }, { note: "No new stream since the last one." });
+}
+
 async function runScheduledPass(pilot: AutoPilot, opts: RunOpts): Promise<RunResult> {
-  const now = new Date();
-  const result: RunResult = { pilotId: pilot.id, produced: 0 };
-
   try {
-    const gate = await quotaGate(pilot);
-    if (!gate.ok) {
-      await markRun(pilot, now, null, gate.error);
-      return { ...result, skipped: gate.skipped };
-    }
+    const gate = await runGate(pilot);
+    if (!gate.ok) return finish(pilot, { produced: 0, skipped: gate.skipped }, { error: gate.error });
 
-    // ── Discover the newest VOD since the last run ──
     const login = parseTwitchLogin(pilot.channel);
-    const data = await getArchiveVods(login);
-    if (!data || data.vods.length === 0) {
-      await markRun(pilot, now, pilot.lastVodId ?? null, `No VODs found for "${login}".`);
-      return { ...result, skipped: "no vods" };
+    const data = await engine.getArchiveVods(login);
+    if (!data) return finish(pilot, { produced: 0, skipped: "channel not found" }, { error: `No Twitch channel called "${login}".` });
+    if (data.vods.length === 0) {
+      return finish(pilot, { produced: 0, skipped: "no vods" }, { error: `No VODs found for "${login}". Their VODs may be off or subscriber-only.` });
     }
-    // A broadcast that's still live isn't finished: clipping it now would take
-    // only its first part and then mark the whole stream done. Wait for it to
-    // end (Live mode is the option that clips while live) — unless it's a
-    // marathon (below).
-    const finished = data.vods.filter((v) => !v.recording);
-    const lastRunAt = pilot.lastRunAt ? Date.parse(pilot.lastRunAt) : 0;
-    let fresh: (typeof data.vods)[number] | undefined = finished
-      // A stream partly clipped while it was still live (marathon) started
-      // before the last run but still has an unclipped tail — keep it eligible.
-      .filter((v) => v.uuid !== pilot.lastVodId && (Date.parse(v.startTime) > lastRunAt || v.uuid === pilot.liveVodId))
-      .sort((a, b) => Date.parse(b.startTime) - Date.parse(a.startTime))[0]
-      // First-ever run (no lastRunAt): take the newest finished VOD so the
-      // pilot does something immediately instead of waiting for the next stream.
-      ?? (lastRunAt === 0 ? finished[0] : undefined);
+    const want = clipsWanted(pilot, gate);
+    const todo = pendingStreams(pilot, data.vods);
+    const clip = (vod: SourceVod, range?: { from: number; to: number }, partial = false) => clipStream(pilot, opts, {
+      vod, range, partial, want, channelName: data.channel.displayName, moreStreams: todo.length > 1,
+      scan: (count) => engine.scanTwitchVodHighlights(vod.uuid, vod.durationSec, count, [], range),
+    });
 
-    // Marathon / 24-7 streams can stay live for days — "wait for it to end"
-    // would mean never posting. Once a broadcast has run long enough, clip
-    // what's recorded so far and remember how far we got (liveVodId/
-    // liveOffset), so the next run and the finished VOD continue from there
-    // instead of re-clipping the same moments.
-    let range: { from: number; to: number } | undefined;
-    let partial = false;
+    // A broadcast that's still live isn't finished: clipping it now would take
+    // only its first part. Wait for it to end (Live mode is the option that
+    // clips while live) — unless it's a marathon: 24/7 streams can stay live
+    // for days. Once one has run long enough, clip what's recorded so far and
+    // remember how far we got (liveVodId/liveOffset), so the next run and the
+    // finished VOD continue from there.
+    const fresh = todo[0];
     if (!fresh) {
       const rec = data.vods.find((v) => v.recording);
       if (rec && rec.durationSec >= MARATHON_MIN_SEC) {
         const from = pilot.liveVodId === rec.uuid ? (pilot.liveOffset ?? 0) : 0;
         const to = rec.durationSec - LIVE_EDGE_MARGIN;
-        if (to - from >= MARATHON_MIN_NEW_SEC) { fresh = rec; range = { from, to }; partial = true; }
+        if (to - from >= MARATHON_MIN_NEW_SEC) return clip(rec, { from, to }, true);
+        return finish(pilot, { produced: 0, skipped: "stream still live — waiting for more of it" }, { note: "They're still live. Vybe clips the new part on the next check." });
       }
-    } else if (pilot.liveVodId === fresh.uuid && (pilot.liveOffset ?? 0) > 0) {
+      return nothingNew(pilot, !!rec);
+    }
+    if (pilot.liveVodId === fresh.uuid && (pilot.liveOffset ?? 0) > 0) {
       // The marathon has ended: only its not-yet-scanned tail is new.
       const from = pilot.liveOffset ?? 0;
       if (fresh.durationSec - from < 120) {
-        await markRun(pilot, now, fresh.uuid, null);
-        return { ...result, vodId: fresh.uuid, skipped: "stream already clipped" };
+        return finish(pilot, { produced: 0, vodId: fresh.uuid, skipped: "stream already clipped" }, { note: `${quoted(fresh.title)} is already clipped.`, done: fresh });
       }
-      range = { from, to: fresh.durationSec };
+      return clip(fresh, { from, to: fresh.durationSec });
     }
-    if (!fresh) {
-      const stillLive = data.vods.some((v) => v.recording);
-      await markRun(pilot, now, pilot.lastVodId ?? null, null);
-      return { ...result, skipped: stillLive ? "stream still live — waiting for it to end" : "no new vod" };
-    }
-
-    // ── Find the best moments ──
-    const planCap = cappedClipsPerRun(gate.plan, pilot.clipsPerRun ?? 3);
-    const want = Math.min(planCap, gate.remaining, MAX_CLIPS_PER_INVOCATION);
-    const scan = await scanTwitchVodHighlights(fresh.uuid, fresh.durationSec, want, [], range);
-    // Bookkeeping for "this part of the stream is done": a marathon pass
-    // only advances the offset (the stream itself isn't finished, so it must
-    // not become lastVodId); a finished stream is marked done as before.
-    const vodId = fresh.uuid;
-    const finishPart = (error: string | null) => partial
-      ? markRun(pilot, now, pilot.lastVodId ?? null, error, { patch: { liveVodId: vodId, liveOffset: range!.to } })
-      : markRun(pilot, now, vodId, error);
-    if (!scan.ok) {
-      // A partial pass retries the same window next run.
-      if (partial) await markRun(pilot, now, pilot.lastVodId ?? null, `Highlight scan failed: ${scan.error}`);
-      else await markRun(pilot, now, vodId, `Highlight scan failed: ${scan.error}`);
-      return { ...result, vodId, skipped: scan.error };
-    }
-    const moments = scan.moments.slice(0, want);
-    if (moments.length === 0) {
-      await finishPart(partial ? null : "No highlights detected in this VOD.");
-      return { ...result, vodId, skipped: "no highlights" };
-    }
-
-    // Confidence = relative match strength within this batch (top moment = 100).
-    const maxScore = Math.max(...moments.map((m) => m.score), 1);
-    const ctx = await loadContext(pilot, data.channel.displayName);
-    const slots = slotsForClips(now, moments.length, parseJsonArray<string>(pilot.postTimes, ["12:00"]), pilot.timezone ?? "UTC");
-
-    let produced = 0;
-    for (let i = 0; i < moments.length; i++) {
-      if (outOfTime(opts)) break;
-      const m = moments[i];
-      // How far this moment spikes above the VOD's normal chat level — an
-      // absolute check, unlike confidence which is only relative to this batch.
-      const momentLift = lift(m.msgsPer5, scan.baselineMsgsPer5);
-      try {
-        await produceClip(ctx, {
-          vodId: fresh.uuid, vodTitle: fresh.title, moment: m,
-          confidence: Math.round((m.score / maxScore) * 100),
-          momentLift,
-          // A genuine spike over baseline, OR chat explicitly asking to clip
-          // it — a "!clip" is a direct human vote, so it clears the bar even
-          // when the raw chat-rate lift is only marginal.
-          standsOut: (m.msgsPer5 > 0 && momentLift >= MIN_AUTOPOST_LIFT) || !!m.clipRequested,
-          releaseAt: slots[i],
-        });
-        produced++;
-      } catch (err) {
-        console.error(`[auto-pilot] pilot ${pilot.id} clip ${i} failed:`, err);
-        // One bad moment shouldn't sink the whole run; keep going.
-      }
-    }
-
-    if (produced === 0) {
-      // Every clip failed (CDN hiccup, render crash…): don't mark this stream
-      // as done, or "Run now"/the next slot would skip it as "no new vod".
-      // Keep the previous VOD + run time so a retry picks it up again.
-      await markRun(pilot, now, pilot.lastVodId ?? null, "All clips failed to render — will retry this stream next run.", { keepLastRun: true });
-    } else {
-      await finishPart(null);
-    }
-    return { ...result, produced, vodId };
+    return clip(fresh);
   } catch (err) {
-    const message = err instanceof Error ? err.message : String(err);
-    console.error(`[auto-pilot] pilot ${pilot.id} run error:`, message);
-    await markRun(pilot, now, pilot.lastVodId ?? null, message).catch(() => {});
-    return { ...result, error: message };
+    return crashed(pilot, err);
   }
 }
 
-// ── Kick: newest finished stream ─────────────────────────────────────────────
+// ── Kick: newest finished stream(s) ──────────────────────────────────────────
 //
 // Same idea as the Twitch scheduled pass: Kick's chat replay (sampled in ~5s
 // windows) + the VOD's audio find the moments; each is cut from the VOD and
 // edited with the template. Kick sits behind Cloudflare, so a block means
-// "retry next run" — it never marks the stream as done.
+// "retry soon" — it never marks the stream as done by itself.
 async function runKickScheduledPass(pilot: AutoPilot, opts: RunOpts): Promise<RunResult> {
-  const now = new Date();
-  const result: RunResult = { pilotId: pilot.id, produced: 0 };
   try {
-    const gate = await quotaGate(pilot);
-    if (!gate.ok) {
-      await markRun(pilot, now, pilot.lastVodId ?? null, gate.error);
-      return { ...result, skipped: gate.skipped };
-    }
+    const gate = await runGate(pilot);
+    if (!gate.ok) return finish(pilot, { produced: 0, skipped: gate.skipped }, { error: gate.error });
     const slug = parseKickSlug(pilot.channel);
-    const data = await getKickVods(slug);
-    if (!data) {
-      await markRun(pilot, now, pilot.lastVodId ?? null, `No Kick channel called "${slug}".`);
-      return { ...result, skipped: "channel not found" };
-    }
+    const data = await engine.getKickVods(slug);
+    if (!data) return finish(pilot, { produced: 0, skipped: "channel not found" }, { error: `No Kick channel called "${slug}".` });
     if (data.vods.length === 0) {
-      await markRun(pilot, now, pilot.lastVodId ?? null, `No VODs found for "${slug}" — their VODs may be off.`);
-      return { ...result, skipped: "no vods" };
+      return finish(pilot, { produced: 0, skipped: "no vods" }, { error: `No VODs found for "${slug}" — their VODs may be off.` });
     }
-    // A stream that's still live isn't finished: wait for it to end.
-    const finished = data.vods.filter((v) => !v.recording && v.durationSec >= 300);
-    const lastRunAt = pilot.lastRunAt ? Date.parse(pilot.lastRunAt) : 0;
-    const fresh = finished.find((v) => v.uuid !== pilot.lastVodId && Date.parse(v.startTime) > lastRunAt)
-      // First-ever run: take the newest finished VOD so the pilot does something now.
-      ?? (lastRunAt === 0 ? finished[0] : undefined);
-    if (!fresh) {
-      const stillLive = data.vods.some((v) => v.recording) || data.channel.live;
-      await markRun(pilot, now, pilot.lastVodId ?? null, null);
-      return { ...result, skipped: stillLive ? "stream still live — waiting for it to end" : "no new vod" };
-    }
-
-    const planCap = cappedClipsPerRun(gate.plan, pilot.clipsPerRun ?? 3);
-    const want = Math.min(planCap, gate.remaining, MAX_CLIPS_PER_INVOCATION);
-    const scan = await scanKickVodHighlights({
-      channelId: data.channel.id, startTime: fresh.startTime, durationSec: fresh.durationSec,
-      count: want, vodRef: fresh.uuid,
+    const todo = pendingStreams(pilot, data.vods);
+    const fresh = todo[0];
+    if (!fresh) return nothingNew(pilot, data.vods.some((v) => v.recording) || !!data.channel.live);
+    return clipStream(pilot, opts, {
+      vod: fresh, want: clipsWanted(pilot, gate), channelName: data.channel.displayName, moreStreams: todo.length > 1,
+      scan: (count) => engine.scanKickVodHighlights({
+        channelId: data.channel.id, startTime: fresh.startTime, durationSec: fresh.durationSec, count, vodRef: fresh.uuid,
+      }),
     });
-    if (!scan.ok) {
-      // Cloudflare / chat-replay trouble is transient: retry this stream next run.
-      const transient = scan.status === 502;
-      await markRun(
-        pilot, now, transient ? pilot.lastVodId ?? null : fresh.uuid, `Highlight scan failed: ${scan.error}`,
-        transient ? { keepLastRun: true } : {},
-      );
-      return { ...result, vodId: fresh.uuid, skipped: scan.error };
-    }
-    const moments = scan.moments.slice(0, want);
-    if (moments.length === 0) {
-      await markRun(pilot, now, fresh.uuid, "No highlights detected in this VOD.");
-      return { ...result, vodId: fresh.uuid, skipped: "no highlights" };
-    }
-
-    const maxScore = Math.max(...moments.map((m) => m.score), 1);
-    const ctx = await loadContext(pilot, data.channel.displayName);
-    const slots = slotsForClips(now, moments.length, parseJsonArray<string>(pilot.postTimes, ["12:00"]), pilot.timezone ?? "UTC");
-    let produced = 0;
-    for (let i = 0; i < moments.length; i++) {
-      if (outOfTime(opts)) break;
-      const m = moments[i];
-      const momentLift = lift(m.msgsPer5, scan.baselineMsgsPer5);
-      try {
-        await produceClip(ctx, {
-          vodId: fresh.uuid, vodTitle: fresh.title, moment: m,
-          confidence: Math.round((m.score / maxScore) * 100),
-          momentLift,
-          standsOut: (m.msgsPer5 > 0 && momentLift >= MIN_AUTOPOST_LIFT) || !!m.clipRequested,
-          releaseAt: slots[i],
-        });
-        produced++;
-      } catch (err) {
-        console.error(`[auto-pilot] pilot ${pilot.id} kick clip ${i} failed:`, err);
-      }
-    }
-    if (produced === 0) {
-      await markRun(pilot, now, pilot.lastVodId ?? null, "All clips failed to render — will retry this stream next run.", { keepLastRun: true });
-    } else {
-      await markRun(pilot, now, fresh.uuid, null);
-    }
-    return { ...result, produced, vodId: fresh.uuid };
   } catch (err) {
-    const message = err instanceof Error ? err.message : String(err);
-    console.error(`[auto-pilot] pilot ${pilot.id} kick run error:`, message);
-    await markRun(pilot, now, pilot.lastVodId ?? null, message, err instanceof KickBlockedError ? { keepLastRun: true } : {}).catch(() => {});
-    return { ...result, error: message };
+    return crashed(pilot, err);
   }
 }
 
@@ -839,71 +933,48 @@ async function runKickScheduledPass(pilot: AutoPilot, opts: RunOpts): Promise<Ru
 // its own playlist (≤ 90s) and edited with the template like any moment.
 async function runKickTopClipsPass(pilot: AutoPilot, opts: RunOpts): Promise<RunResult> {
   const now = new Date();
-  const result: RunResult = { pilotId: pilot.id, produced: 0 };
   try {
-    const gate = await quotaGate(pilot);
-    if (!gate.ok) {
-      await markRun(pilot, now, pilot.lastVodId ?? null, gate.error);
-      return { ...result, skipped: gate.skipped };
-    }
+    const gate = await runGate(pilot);
+    if (!gate.ok) return finish(pilot, { produced: 0, skipped: gate.skipped }, { error: gate.error });
     const slug = parseKickSlug(pilot.channel);
     const windowDays = pilot.clipWindow === 7 ? 7 : 1;
-    const data = await getKickTopClips(slug, windowDays, TOP_CLIPS_FETCH);
-    if (!data) {
-      await markRun(pilot, now, pilot.lastVodId ?? null, `No Kick channel called "${slug}".`);
-      return { ...result, skipped: "channel not found" };
-    }
+    const span = windowDays === 1 ? "24 hours" : "7 days";
+    const data = await engine.getKickTopClips(slug, windowDays, TOP_CLIPS_FETCH);
+    if (!data) return finish(pilot, { produced: 0, skipped: "channel not found" }, { error: `No Kick channel called "${slug}".` });
     const since = now.getTime() - windowDays * 86_400_000;
     const used = await usedMoments(pilot.id);
     const fresh = data.clips
       .filter((c) => Date.parse(c.created_at) >= since && c.duration >= 5 && !used.clipIds.has(c.id))
       .sort((a, b) => b.view_count - a.view_count);
     if (fresh.length === 0) {
-      await markRun(pilot, now, pilot.lastVodId ?? null, null);
-      return { ...result, skipped: `no new clips in the last ${windowDays === 1 ? "24 hours" : "7 days"}` };
+      return finish(pilot, { produced: 0, skipped: `no new clips in the last ${span}` }, { note: `No new viewer clips in the last ${span}.` });
     }
 
-    const planCap = cappedClipsPerRun(gate.plan, pilot.clipsPerRun ?? 3);
-    const picks = fresh.slice(0, Math.min(planCap, gate.remaining, MAX_CLIPS_PER_INVOCATION));
+    const picks = fresh.slice(0, Math.min(clipsWanted(pilot, gate), pilot.pendingClips || Infinity));
     const ctx = await loadContext(pilot, data.channel.displayName);
     const topViews = Math.max(1, picks[0].view_count);
-    const slots = slotsForClips(now, picks.length, parseJsonArray<string>(pilot.postTimes, ["12:00"]), pilot.timezone ?? "UTC");
-    let produced = 0;
-    for (let i = 0; i < picks.length; i++) {
-      if (outOfTime(opts)) break;
-      const clip = picks[i];
+    return finishTopClips(pilot, await produceAll(ctx, picks.map((clip) => {
       const length = Math.min(clip.duration, 90);
-      try {
-        await produceClip(ctx, {
-          vodId: clip.livestreamId ?? `clip:${clip.id}`, vodTitle: clip.title,
-          // Clippers stop recording just after the moment — the peak sits late in the clip.
-          moment: { t: Math.round(length * 0.7), msgsPer5: 0 },
-          confidence: Math.round((clip.view_count / topViews) * 100),
-          momentLift: NaN,
-          standsOut: true,   // viewers clipped it — a direct human vote
-          releaseAt: slots[i],
-          section: {
-            length,
-            load: (peakOffset) => extractKickClip(
-              clip.videoUrl, length,
-              { id: clip.id, title: clip.title, streamer: data.channel.displayName, pageUrl: clip.url },
-              { peakOffset },
-            ),
-          },
-          extraMeta: { kickClipId: clip.id, kickClipUrl: clip.url, kickClipViews: clip.view_count, clippedBy: clip.creator_name },
-        });
-        produced++;
-      } catch (err) {
-        console.error(`[auto-pilot] pilot ${pilot.id} kick top clip ${clip.id} failed:`, err);
-      }
-    }
-    await markRun(pilot, now, pilot.lastVodId ?? null, produced === 0 ? "All clips failed to render — will retry next run." : null);
-    return { ...result, produced };
+      return {
+        vodId: clip.livestreamId ?? `clip:${clip.id}`, vodTitle: clip.title,
+        // Clippers stop recording just after the moment — the peak sits late in the clip.
+        moment: { t: Math.round(length * 0.7), msgsPer5: 0 },
+        confidence: Math.round((clip.view_count / topViews) * 100),
+        momentLift: NaN,
+        standsOut: true,   // viewers clipped it — a direct human vote
+        section: {
+          length,
+          load: (peakOffset: number) => extractKickClip(
+            clip.videoUrl, length,
+            { id: clip.id, title: clip.title, streamer: data.channel.displayName, pageUrl: clip.url },
+            { peakOffset },
+          ),
+        },
+        extraMeta: { kickClipId: clip.id, kickClipUrl: clip.url, kickClipViews: clip.view_count, clippedBy: clip.creator_name },
+      };
+    }), opts));
   } catch (err) {
-    const message = err instanceof Error ? err.message : String(err);
-    console.error(`[auto-pilot] pilot ${pilot.id} kick top-clips error:`, message);
-    await markRun(pilot, now, pilot.lastVodId ?? null, message).catch(() => {});
-    return { ...result, error: message };
+    return crashed(pilot, err);
   }
 }
 
@@ -919,18 +990,24 @@ async function runLivePass(pilot: AutoPilot, opts: RunOpts): Promise<RunResult> 
   const now = new Date();
   const result: RunResult = { pilotId: pilot.id, produced: 0 };
   const next = new Date(now.getTime() + LIVE_POLL_MS).toISOString();
-  const save = (patch: Partial<typeof autoPilots.$inferInsert>) =>
-    db.update(autoPilots).set({ lastRunAt: now.toISOString(), nextRunAt: next, ...patch }).where(eq(autoPilots.id, pilot.id));
+  const save = async (patch: Partial<typeof autoPilots.$inferInsert>) => {
+    if (!(await stillSame(pilot))) return;
+    result.note = patch.lastError ?? patch.lastResult ?? undefined;
+    await db.update(autoPilots).set({ lastRunAt: now.toISOString(), nextRunAt: next, failCount: 0, lastResult: null, ...patch }).where(eq(autoPilots.id, pilot.id));
+  };
+  // The same window failing again and again must not block the rest of the stream.
+  const fails = (pilot.failCount ?? 0) + 1;
+  const giveUp = fails >= MAX_ATTEMPTS;
 
   try {
-    const gate = await quotaGate(pilot);
+    const gate = await runGate(pilot);
     if (!gate.ok) {
       await save({ lastError: gate.error });
       return { ...result, skipped: gate.skipped };
     }
 
     const login = parseTwitchLogin(pilot.channel);
-    const status = await getLiveStatus(login);
+    const status = await engine.getLiveStatus(login);
     if (!status) {
       await save({ lastError: `No Twitch channel called "${login}".`, liveState: "offline" });
       return { ...result, skipped: "channel not found" };
@@ -938,7 +1015,7 @@ async function runLivePass(pilot: AutoPilot, opts: RunOpts): Promise<RunResult> 
 
     // Which broadcast to work on: the one recording now, or — if the one we
     // were following just ended — its finished VOD, for a final pass.
-    let vod: { uuid: string; durationSec: number; recording: boolean; title: string } | null = null;
+    let vod: { uuid: string; durationSec: number; recording: boolean; title: string; startTime?: string } | null = null;
     if (status.recordingVod) {
       vod = { ...status.recordingVod, recording: true };
     } else if (pilot.liveVodId && status.latestVod?.uuid === pilot.liveVodId && (pilot.liveOffset ?? 0) < status.latestVod.durationSec - 30) {
@@ -949,6 +1026,7 @@ async function runLivePass(pilot: AutoPilot, opts: RunOpts): Promise<RunResult> 
       const vodsOff = status.live; // live, but no recording archive
       await save({
         liveState: vodsOff ? "vods_off" : "offline",
+        lastResult: "They're offline. Clipping starts when they go live.",
         lastError: vodsOff ? "Live now, but this channel's VODs are off or subscriber-only — Live mode needs public VODs." : null,
       });
       return { ...result, skipped: vodsOff ? "live but no vod" : "offline" };
@@ -970,7 +1048,7 @@ async function runLivePass(pilot: AutoPilot, opts: RunOpts): Promise<RunResult> 
     const liveState = vod.recording ? "live" : "offline";
 
     if (clipsSoFar >= planCap) {
-      await save({ liveVodId: vod.uuid, liveOffset: Math.max(offset, to), liveClips: clipsSoFar, liveState, lastError: null });
+      await save({ liveVodId: vod.uuid, liveOffset: Math.max(offset, to), liveClips: clipsSoFar, liveState, lastError: null, lastResult: `Made all ${clipsText(planCap)} for this stream.` });
       return { ...result, vodId: vod.uuid, skipped: `stream cap reached (${planCap} clips)` };
     }
     if (to - offset < (vod.recording ? LIVE_MIN_WINDOW : 120)) {
@@ -979,18 +1057,25 @@ async function runLivePass(pilot: AutoPilot, opts: RunOpts): Promise<RunResult> 
         liveVodId: vod.uuid, liveOffset: vod.recording ? offset : vod.durationSec,
         liveClips: clipsSoFar, liveBaseline: baseline, liveSamples: samples,
         liveScoreRef: scoreRef, liveWindows: windows, liveState, lastError: null,
+        lastResult: vod.recording ? "Watching the stream. Not enough new footage to scan yet." : "The stream ended. Waiting for the next one.",
       });
       return { ...result, vodId: vod.uuid, skipped: "waiting for more stream" };
     }
 
     const want = Math.min(LIVE_MAX_CLIPS_PER_PASS, planCap - clipsSoFar, gate.remaining);
-    const scan = await scanTwitchVodHighlights(vod.uuid, vod.durationSec, Math.max(want * 2, 3), [], { from: offset, to });
+    const scan = await engine.scanTwitchVodHighlights(vod.uuid, vod.durationSec, Math.max(want * 2, 3), [], { from: offset, to });
     if (!scan.ok) {
-      // Keep the offset: a transient chat/CDN failure retries the same window.
-      await save({ liveVodId: vod.uuid, liveClips: clipsSoFar, liveState, lastError: `Live scan failed: ${scan.error}` });
+      // Keep the offset (saved even when just joining, or a new broadcast would
+      // inherit the last one's): a passing chat/CDN failure retries the window.
+      await save({
+        liveVodId: vod.uuid, liveOffset: giveUp ? to : offset, liveClips: clipsSoFar,
+        liveBaseline: baseline, liveSamples: samples, liveScoreRef: scoreRef, liveWindows: windows, liveState,
+        failCount: giveUp ? 0 : fails, lastError: `Live scan failed: ${scan.error}`,
+      });
       return { ...result, vodId: vod.uuid, skipped: scan.error };
     }
 
+    const before = { liveBaseline: baseline, liveSamples: samples, liveScoreRef: scoreRef, liveWindows: windows };
     // Running chat baseline across every window of this broadcast, so "is
     // this a spike?" is judged against the whole stream so far, not just a
     // quiet (or hyped) last few minutes.
@@ -1031,7 +1116,7 @@ async function runLivePass(pilot: AutoPilot, opts: RunOpts): Promise<RunResult> 
       for (const { m, l } of picks) {
         if (outOfTime(opts)) break;
         try {
-          await produceClip(ctx, {
+          await engine.produceClip(ctx, {
             vodId: vod.uuid, vodTitle: vod.title, moment: m,
             // Live confidence: how far the moment's score clears the stream's
             // typical best (1.1× ≈ 60, 1.5× ≈ 100); a clip request floors at 80.
@@ -1047,6 +1132,12 @@ async function runLivePass(pilot: AutoPilot, opts: RunOpts): Promise<RunResult> 
         }
       }
     }
+    if (picks.length > 0 && produced === 0 && !giveUp) {
+      // Nothing rendered: leave this window (and the running averages) as they
+      // were, so the next check has another go at the same moments.
+      await save({ liveVodId: vod.uuid, liveOffset: offset, liveClips: clipsSoFar, ...before, liveState, failCount: fails, lastError: "Live clips failed to render. Trying again shortly." });
+      return { ...result, vodId: vod.uuid };
+    }
     clipsSoFar += produced;
     offset = to;
 
@@ -1054,13 +1145,15 @@ async function runLivePass(pilot: AutoPilot, opts: RunOpts): Promise<RunResult> 
       liveVodId: vod.uuid, liveOffset: offset, liveClips: clipsSoFar,
       liveBaseline: baseline, liveSamples: samples, liveScoreRef: scoreRef, liveWindows: windows, liveState,
       lastVodId: vod.recording ? pilot.lastVodId : vod.uuid,
+      ...(vod.recording || !vod.startTime ? {} : { lastVodAt: vod.startTime }),
       lastError: picks.length > 0 && produced === 0 ? "Live clips failed to render." : null,
+      lastResult: produced > 0 ? `Made ${clipsText(produced)} from the last part of the stream (${clipsSoFar} of ${planCap}).` : "Scanned the last part of the stream. Nothing stood out yet.",
     });
     return { ...result, produced, vodId: vod.uuid };
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
     console.error(`[auto-pilot] pilot ${pilot.id} live pass error:`, message);
-    await save({ lastError: message }).catch(() => {});
+    await save({ lastError: message, failCount: pilot.failCount ?? 0 }).catch(() => {});
     return { ...result, error: message };
   }
 }
@@ -1087,23 +1180,80 @@ async function templateSubtitles(videoUrl: string, start: number, end: number, l
   return subs;
 }
 
-// Persist run bookkeeping: advance lastRunAt / nextRunAt, remember the VOD, and
-// record any error. Never throws into the caller's happy path.
-async function markRun(
-  pilot: AutoPilot, ranAt: Date, vodId: string | null, error: string | null,
-  opts: { keepLastRun?: boolean; patch?: Partial<typeof autoPilots.$inferInsert> } = {},
-): Promise<void> {
-  const days = parseJsonArray<number>(pilot.days, []);
-  const postTimes = parseJsonArray<string>(pilot.postTimes, ["12:00"]);
+// After this many failures in a row, stop retrying early (and move past the
+// stream that keeps failing).
+const MAX_ATTEMPTS = 3;
+const RETRY_MIN = [30, 120];
+
+type RunOutcome = {
+  note?: string;                                  // what happened, for the pilot's card
+  error?: string;                                 // something the user should know about
+  done?: { uuid: string; startTime: string };     // this stream is handled
+  failed?: boolean;                               // worth another try soon
+  /** What to save instead once the retries run out. */
+  giveUp?: { name: string } & Pick<RunOutcome, "done" | "patch">;
+  retryMin?: number;                              // look again this soon
+  pendingClips?: number;                          // top clips left over by a timed-out run
+  patch?: Partial<typeof autoPilots.$inferInsert>;
+};
+
+/** False when the pilot was deleted, or pointed at another channel, mid-run. */
+async function stillSame(pilot: AutoPilot): Promise<AutoPilot | null> {
+  const cur = (await db.select().from(autoPilots).where(eq(autoPilots.id, pilot.id)).limit(1))[0];
+  return cur && cur.channel === pilot.channel && cur.platform === pilot.platform
+    && cur.source === pilot.source && cur.liveMode === pilot.liveMode ? cur : null;
+}
+
+// Persist run bookkeeping: what happened, which stream is handled, when to look
+// next. Returns the sentence shown to the user.
+async function markRun(pilot: AutoPilot, o: RunOutcome): Promise<string> {
+  const now = new Date();
+  const fails = o.failed ? (pilot.failCount ?? 0) + 1 : 0;
+  const retry = o.failed && fails < MAX_ATTEMPTS;
+  const gaveUp = o.failed && !retry && o.giveUp ? o.giveUp : null;
+  const retryMin = retry ? RETRY_MIN[fails - 1] : o.retryMin;
+  const done = o.done ?? gaveUp?.done;
+  const error = !o.error ? null
+    : retry ? `${o.error} Trying again in ${retryMin! < 60 ? `${retryMin} minutes` : `${retryMin! / 60} hours`}.`
+      : gaveUp ? `${o.error} Skipped it after ${MAX_ATTEMPTS} tries.` : o.error;
+  const text = error ?? o.note ?? "";
+
+  // The schedule may have been edited while the run was going.
+  const cur = await stillSame(pilot);
+  if (!cur) return text;
+  const regular = nextScanAt(now, cur.cadence, parseJsonArray<number>(cur.days, []), parseJsonArray<string>(cur.postTimes, ["12:00"]), cur.timezone ?? "UTC");
+  const soon = retryMin ? new Date(now.getTime() + retryMin * 60_000).toISOString() : null;
   await db.update(autoPilots).set({
-    // keepLastRun: the stream filter is "started after lastRunAt", so advancing
-    // it after a total failure would also hide the stream from a retry.
-    lastRunAt: opts.keepLastRun ? pilot.lastRunAt : ranAt.toISOString(),
-    lastVodId: vodId,
-    nextRunAt: nextScanAt(ranAt, pilot.cadence, days, postTimes, pilot.timezone ?? "UTC"),
+    lastRunAt: now.toISOString(),
+    nextRunAt: soon && soon < regular ? soon : regular,
     lastError: error,
-    ...opts.patch,
+    lastResult: o.note ?? null,
+    failCount: retry ? fails : 0,
+    pendingClips: o.pendingClips ?? 0,
+    ...(done ? { lastVodId: done.uuid, lastVodAt: done.startTime } : {}),
+    ...gaveUp?.patch,
+    ...o.patch,
   }).where(eq(autoPilots.id, pilot.id));
+  return text;
+}
+
+// Columns newer than the first Auto-Pilot release. migrate.ts adds them on
+// /api/init, but the cron can reach a new deploy before any page does.
+export const AUTO_PILOT_COLUMNS = [
+  "last_vod_at TEXT", "last_result TEXT", "fail_count INTEGER DEFAULT 0", "pending_clips INTEGER DEFAULT 0", "running_since TEXT",
+];
+let columnsReady: Promise<void> | null = null;
+export function ensureAutoPilotColumns(): Promise<void> {
+  columnsReady ??= (async () => {
+    const have = await client.execute("PRAGMA table_info(auto_pilots)");
+    const names = new Set(have.rows.map((r) => String((r as unknown as { name: string }).name)));
+    if (names.size === 0) return; // no table yet: migrate.ts creates it
+    for (const col of AUTO_PILOT_COLUMNS) {
+      // Another instance may add it first; that's the outcome we want.
+      if (!names.has(col.split(" ")[0])) await client.execute(`ALTER TABLE auto_pilots ADD COLUMN ${col}`).catch(() => {});
+    }
+  })().catch((err) => { columnsReady = null; throw err; });
+  return columnsReady;
 }
 
 // ─── Cron entry: run all due pilots ──────────────────────────────────────────
@@ -1113,8 +1263,7 @@ async function markRun(
 export async function runDueAutoPilots(
   limit = 3, budget: { startBy?: number; clipBy?: number } = {},
 ): Promise<RunResult[]> {
-  // Ensure the table exists even on a fresh DB that hasn't hit /api/init yet.
-  await client.execute("SELECT 1 FROM auto_pilots LIMIT 1").catch(() => {});
+  await ensureAutoPilotColumns();
 
   const nowIso = new Date().toISOString();
   const due = await db
@@ -1163,6 +1312,7 @@ export async function resolvePilotTargets(userId: number, raw: unknown, legacyId
   for (const t of list) {
     const acct = owned.find((a) => a.id === t.accountId);
     if (!acct) return { error: "One of the accounts isn't connected anymore. Reload and pick again." };
+    if (acct.isActive === false) return { error: `@${acct.username} is disconnected. Reconnect it first, or pick another account.` };
     if (!(VIDEO_PLATFORMS as readonly string[]).includes(acct.platform)) {
       return { error: `Clips can't be posted to ${acct.platform}.` };
     }

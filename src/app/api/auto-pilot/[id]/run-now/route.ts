@@ -3,7 +3,7 @@ import { getServerSession } from "@/lib/auth";
 import { db } from "@/lib/db";
 import { autoPilots } from "@/lib/schema";
 import { eq, and } from "drizzle-orm";
-import { runOneAutoPilot } from "@/lib/auto-pilot";
+import { runOneAutoPilot, ensureAutoPilotColumns } from "@/lib/auto-pilot";
 
 // Manually trigger one of the caller's own Auto-Pilot schedules. Same engine the
 // cron uses — handy for testing a pilot end-to-end without waiting for its slot.
@@ -20,6 +20,7 @@ export async function POST(
   const pilotId = Number(id);
   if (!Number.isFinite(pilotId)) return NextResponse.json({ error: "Invalid id" }, { status: 400 });
 
+  await ensureAutoPilotColumns();
   const pilot = (await db
     .select()
     .from(autoPilots)
@@ -28,7 +29,10 @@ export async function POST(
   if (!pilot) return NextResponse.json({ error: "Auto-Pilot not found" }, { status: 404 });
 
   try {
-    const result = await runOneAutoPilot(pilot);
+    // Stop starting clips early enough to save the outcome before the function
+    // is cut off; whatever is left follows in a scheduled run minutes later.
+    const result = await runOneAutoPilot(pilot, { deadline: Date.now() + 180_000 });
+    if (result.busy) return NextResponse.json({ error: result.note }, { status: 409 });
     return NextResponse.json({ ok: true, result });
   } catch (err) {
     console.error("[auto-pilot/run-now]", err);
