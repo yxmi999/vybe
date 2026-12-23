@@ -183,7 +183,7 @@ export default function TikTokPostModal({
                 {creator.creator_avatar_url && <img src={creator.creator_avatar_url} alt="" className="w-9 h-9 rounded-full" />}
                 <div>
                   <p className="text-sm font-semibold text-white/80">{creator.creator_nickname}</p>
-                  <p className="text-xs text-white/35">@{creator.creator_username}</p>
+                  <p className="text-xs text-white/35">@{creator.creator_username.replace(/^@/, "")}</p>
                 </div>
               </div>
 

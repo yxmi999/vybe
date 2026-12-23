@@ -426,15 +426,15 @@ function ComposeInner() {
     if (isVideoMode && !videoTitle.trim() && !content.trim()) return "Add a title or caption for your video.";
     for (const a of selectedAccs) {
       const p = problemFor(a);
-      if (p) return `@${a.username}: ${p}`;
+      if (p) return `@${a.username.replace(/^@/, "")}: ${p}`;
     }
     if (directTiktok.length && draft) return "TikTok direct posts can't be saved as drafts. Switch TikTok to “Send to drafts”.";
     if (directTiktok.length && when !== "now") return "Posting straight to TikTok happens right away. Switch TikTok to “Send to drafts” to schedule it, or choose “Post now”.";
     if (!draft && when !== "now") {
       for (const a of batchAccs) {
         const t = new Date(when === "custom" ? timeFor(a.id) : scheduledAt);
-        if (Number.isNaN(t.getTime())) return `Pick a valid time for @${a.username}.`;
-        if (t.getTime() < now - 60_000) return `The time for @${a.username} is in the past.`;
+        if (Number.isNaN(t.getTime())) return `Pick a valid time for @${a.username.replace(/^@/, "")}.`;
+        if (t.getTime() < now - 60_000) return `The time for @${a.username.replace(/^@/, "")} is in the past.`;
       }
     }
     return null;
@@ -891,8 +891,8 @@ function ComposeInner() {
               {batchAccs.map((a) => (
                 <div key={a.id} className="flex items-center gap-3 px-3 py-2">
                   <BrandIcon platform={a.platform} size={15} />
-                  <span className="text-[13px] text-white/75 truncate flex-1 min-w-0">@{a.username}</span>
-                  <input type="datetime-local" value={timeFor(a.id)} aria-label={`Time for @${a.username}`}
+                  <span className="text-[13px] text-white/75 truncate flex-1 min-w-0">@{a.username.replace(/^@/, "")}</span>
+                  <input type="datetime-local" value={timeFor(a.id)} aria-label={`Time for @${a.username.replace(/^@/, "")}`}
                     onChange={(e) => setCustomTimes((t) => ({ ...t, [a.id]: e.target.value }))}
                     className="bg-white/[0.04] border border-white/[0.08] rounded-lg px-2.5 py-1.5 text-[12px] text-white/80 outline-none focus:border-violet-500/50 [color-scheme:dark]" />
                 </div>
@@ -1061,7 +1061,7 @@ function ResultsView({ results, accounts, directTiktok, onAnother }: {
         {directTiktok.map((a) => (
           <li key={`tt-${a.id}`} className="flex items-center gap-3 px-4 py-3">
             <BrandIcon platform="tiktok" size={16} />
-            <p className="text-[13px] font-medium text-white/80 truncate flex-1">@{a.username}</p>
+            <p className="text-[13px] font-medium text-white/80 truncate flex-1">@{a.username.replace(/^@/, "")}</p>
             <span className="text-[11px] text-white/45">In TikTok&apos;s posting screen</span>
           </li>
         ))}

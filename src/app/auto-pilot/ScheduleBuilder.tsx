@@ -957,7 +957,7 @@ export default function ScheduleBuilder({ videoAccounts, campaigns, maxClipsPerR
                           <label className="flex items-center gap-2 text-[11px] text-white/40">
                             <span className="flex-shrink-0">Posts</span>
                             <select value={t.offsetMin} onChange={(e) => setOffset(a.id, Number(e.target.value))}
-                              aria-label={`When to post to @${a.username}`}
+                              aria-label={`When to post to @${a.username.replace(/^@/, "")}`}
                               className="flex-1 min-w-0 bg-d0c border border-white/[0.08] rounded-md px-2 py-1 text-[12px] text-white/80 outline-none focus:border-violet-500/50">
                               {OFFSET_CHOICES.map((m) => <option key={m} value={m}>{m === 0 ? "At release time" : `${offsetLabel(m)} after release`}</option>)}
                             </select>

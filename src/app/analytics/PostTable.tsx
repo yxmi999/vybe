@@ -46,7 +46,7 @@ export function PostTable({ videos, campaigns, missing, emptyText, onAssigned }:
   const sortBy = (key: SortKey) => { setSort((s) => ({ key, desc: s.key === key ? !s.desc : true })); pager.setPage(1); };
 
   const th = (key: SortKey, label: string, title?: string) => (
-    <th key={key} scope="col" aria-sort={sort.key === key ? (sort.desc ? "descending" : "ascending") : "none"} className="px-3 py-2 text-right">
+    <th key={key} scope="col" aria-sort={sort.key === key ? (sort.desc ? "descending" : "ascending") : "none"} className={cn("pl-3 py-2 text-right", key === "revenue" ? "pr-5" : "pr-3")}>
       <button type="button" title={title} onClick={() => sortBy(key)}
         className={cn("inline-flex items-center gap-1 py-1 text-[11px] font-medium whitespace-nowrap hover:text-white/80", sort.key === key ? "text-white/80" : "text-white/40")}>
         {sort.key === key && (sort.desc ? <ArrowDown size={11} /> : <ArrowUp size={11} />)}{label}

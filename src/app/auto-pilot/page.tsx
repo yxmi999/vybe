@@ -511,10 +511,10 @@ function PilotCard({ pilot, busy, campaigns, accounts, onRun, onToggle, onDelete
           <span className="text-[10px] uppercase tracking-wider font-semibold text-white/30 flex-shrink-0">Posts to</span>
           <div className="flex flex-wrap gap-1.5 min-w-0">
             {targets.map((t) => (
-              <span key={t.accountId} title={`${PLATFORM_LABEL[t.account!.platform] ?? t.account!.platform} · @${t.account!.username} · ${offsetLabel(t.offsetMin)}`}
+              <span key={t.accountId} title={`${PLATFORM_LABEL[t.account!.platform] ?? t.account!.platform} · @${t.account!.username.replace(/^@/, "")} · ${offsetLabel(t.offsetMin)}`}
                 className="inline-flex items-center gap-1.5 rounded-full bg-white/[0.04] border border-white/[0.07] pl-1.5 pr-2 py-0.5 text-[10px] text-white/60 max-w-[160px]">
                 <BrandIcon platform={t.account!.platform} size={11} />
-                <span className="truncate">@{t.account!.username}</span>
+                <span className="truncate">@{t.account!.username.replace(/^@/, "")}</span>
                 {t.offsetMin > 0 && <span className="text-white/30 tabular-nums">{offsetLabel(t.offsetMin)}</span>}
               </span>
             ))}
@@ -744,17 +744,17 @@ function ReviewCard({ item, busy, onDecide }: {
         {item.viralityVerdict && <p className="text-[11px] text-white/35 line-clamp-2">{item.viralityVerdict}</p>}
         <div className="flex flex-wrap items-center gap-1.5">
           {item.targets.map((t) => (
-            <span key={t.postId} title={`@${t.username}${t.offsetMin ? ` · ${offsetLabel(t.offsetMin)}` : ""}`}
+            <span key={t.postId} title={`@${t.username.replace(/^@/, "")}${t.offsetMin ? ` · ${offsetLabel(t.offsetMin)}` : ""}`}
               className="inline-flex items-center gap-1 rounded-full bg-white/[0.04] border border-white/[0.07] pl-1.5 pr-2 py-0.5 text-[10px] text-white/55">
               <BrandIcon platform={t.platform} size={10} />
-              {t.offsetMin > 0 ? <span className="tabular-nums">{offsetLabel(t.offsetMin)}</span> : <span className="truncate max-w-[90px]">@{t.username}</span>}
+              {t.offsetMin > 0 ? <span className="tabular-nums">{offsetLabel(t.offsetMin)}</span> : <span className="truncate max-w-[90px]">@{t.username.replace(/^@/, "")}</span>}
             </span>
           ))}
           <span className="text-[10px] text-white/25 ml-auto">{formatDistanceToNow(new Date(item.createdAt), { addSuffix: true })}</span>
         </div>
         {off.length > 0 && (
           <p className="text-[11px] text-amber-200/85 flex items-start gap-1.5"><Unplug size={12} className="mt-px shrink-0" />
-            <span>{off.map((t) => `@${t.username}`).join(", ")} {off.length === 1 ? "is" : "are"} disconnected. <Link href="/accounts" className="font-semibold underline underline-offset-2">Reconnect</Link></span></p>
+            <span>{off.map((t) => `@${t.username.replace(/^@/, "")}`).join(", ")} {off.length === 1 ? "is" : "are"} disconnected. <Link href="/accounts" className="font-semibold underline underline-offset-2">Reconnect</Link></span></p>
         )}
         <div className="mt-auto space-y-2">
           {when === null ? (

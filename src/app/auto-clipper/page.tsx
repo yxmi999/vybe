@@ -858,7 +858,7 @@ export default function AutoClipperPage() {
                             >
                               {accounts.length === 0 && <option value="">No accounts connected</option>}
                               {accounts.map((a) => (
-                                <option key={a.id} value={a.id}>{PLATFORM_NAME[a.platform] ?? a.platform} · @{a.username}</option>
+                                <option key={a.id} value={a.id}>{PLATFORM_NAME[a.platform] ?? a.platform} · @{a.username.replace(/^@/, "")}</option>
                               ))}
                             </select>
                           </label>
