@@ -68,10 +68,10 @@ export async function POST(req: NextRequest) {
     const content = typeof it.content === "string" ? it.content : "";
     const limit = CAPTION_LIMITS[acct.platform] ?? 5000;
     if (content.length > limit) {
-      return NextResponse.json({ error: `Caption for @${acct.username} is over ${acct.platform === "twitter" ? "X" : acct.platform}'s ${limit} character limit.` }, { status: 400 });
+      return NextResponse.json({ error: `Caption for @${acct.username.replace(/^@/, "")} is over ${acct.platform === "twitter" ? "X" : acct.platform}'s ${limit} character limit.` }, { status: 400 });
     }
     const when = it.publishNow ? new Date(now) : new Date(it.scheduledAt ?? "");
-    if (Number.isNaN(when.getTime())) return NextResponse.json({ error: `Pick a valid time for @${acct.username}.` }, { status: 400 });
+    if (Number.isNaN(when.getTime())) return NextResponse.json({ error: `Pick a valid time for @${acct.username.replace(/^@/, "")}.` }, { status: 400 });
     rows.push({
       accountId: acct.id,
       platform: acct.platform,

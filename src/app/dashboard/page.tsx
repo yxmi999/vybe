@@ -298,7 +298,7 @@ export default function Dashboard() {
                           <span className="flex-1 min-w-0">
                             <span className="block text-sm text-white/85 font-medium truncate">{nameOf(post)}</span>
                             <span className={cn("block text-[12px] truncate mt-0.5", post.status === "failed" ? "text-red-300/90" : "text-white/50")}>
-                              {post.status === "failed" && post.errorMessage ? post.errorMessage : `@${account?.username ?? "unknown"} · ${format(new Date(post.scheduledAt), "d MMM yyyy, HH:mm")}`}
+                              {post.status === "failed" && post.errorMessage ? post.errorMessage : `@${account?.username.replace(/^@/, "") ?? "unknown"} · ${format(new Date(post.scheduledAt), "d MMM yyyy, HH:mm")}`}
                             </span>
                           </span>
                           <span className={cn("text-[11px] font-medium px-2 py-0.5 rounded-full flex-shrink-0", tone(post.status).chip)}>{tone(post.status).label}</span>

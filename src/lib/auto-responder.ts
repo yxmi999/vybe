@@ -98,7 +98,7 @@ async function runForAccount(account: Account, rules: Rule[], result: AutoRespon
   try {
     token = await tokenFor(account);
   } catch (err) {
-    const msg = `Couldn't sign in to @${account.username}: ${errMsg(err)}. Reconnect the account on the Accounts page.`;
+    const msg = `Couldn't sign in to @${account.username.replace(/^@/, "")}: ${errMsg(err)}. Reconnect the account on the Accounts page.`;
     result.errors.push(msg);
     await db.update(autoResponses).set({ lastError: msg }).where(inArray(autoResponses.id, ruleIds));
     return;
@@ -125,7 +125,7 @@ async function runForAccount(account: Account, rules: Rule[], result: AutoRespon
       fetchFailed = true;
       const msg = `Couldn't read comments: ${errMsg(err)}`;
       for (const id of ruleIds) ruleErrors.set(id, msg);
-      console.error(`[auto-responder] @${account.username} post ${post.id}:`, errMsg(err));
+      console.error(`[auto-responder] @${account.username.replace(/^@/, "")} post ${post.id}:`, errMsg(err));
       continue;
     }
 
@@ -166,7 +166,7 @@ async function runForAccount(account: Account, rules: Rule[], result: AutoRespon
   }
 
   if (heldBack > 0 || budget <= 0) {
-    result.errors.push(`@${account.username}: reply limit reached (${MAX_REPLIES_PER_RUN}/run, ${MAX_REPLIES_PER_DAY}/day) — the rest will be answered on the next runs.`);
+    result.errors.push(`@${account.username.replace(/^@/, "")}: reply limit reached (${MAX_REPLIES_PER_RUN}/run, ${MAX_REPLIES_PER_DAY}/day) — the rest will be answered on the next runs.`);
   }
 
   // Advance the cursor only when every post was read and nothing was held back
@@ -178,7 +178,7 @@ async function runForAccount(account: Account, rules: Rule[], result: AutoRespon
       lastError: ruleErrors.get(r.id) ?? null,
     }).where(eq(autoResponses.id, r.id));
   }
-  for (const msg of new Set(ruleErrors.values())) result.errors.push(`@${account.username}: ${msg}`);
+  for (const msg of new Set(ruleErrors.values())) result.errors.push(`@${account.username.replace(/^@/, "")}: ${msg}`);
 }
 
 /** Run every active rule, or only one user's rules when `userId` is given. */
@@ -208,8 +208,8 @@ export async function runAutoResponder(opts: { userId?: number } = {}): Promise<
     try {
       await runForAccount(account, rules, result);
     } catch (err) {
-      console.error(`[auto-responder] account ${account.platform} @${account.username}:`, err);
-      result.errors.push(`@${account.username}: ${errMsg(err)}`);
+      console.error(`[auto-responder] account ${account.platform} @${account.username.replace(/^@/, "")}:`, err);
+      result.errors.push(`@${account.username.replace(/^@/, "")}: ${errMsg(err)}`);
     }
   }
   return result;

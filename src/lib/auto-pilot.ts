@@ -1312,7 +1312,7 @@ export async function resolvePilotTargets(userId: number, raw: unknown, legacyId
   for (const t of list) {
     const acct = owned.find((a) => a.id === t.accountId);
     if (!acct) return { error: "One of the accounts isn't connected anymore. Reload and pick again." };
-    if (acct.isActive === false) return { error: `@${acct.username} is disconnected. Reconnect it first, or pick another account.` };
+    if (acct.isActive === false) return { error: `@${acct.username.replace(/^@/, "")} is disconnected. Reconnect it first, or pick another account.` };
     if (!(VIDEO_PLATFORMS as readonly string[]).includes(acct.platform)) {
       return { error: `Clips can't be posted to ${acct.platform}.` };
     }

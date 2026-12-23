@@ -525,7 +525,7 @@ function PilotCard({ pilot, busy, campaigns, accounts, onRun, onToggle, onDelete
       {off.length > 0 && (
         <p className="rounded-lg border border-amber-500/20 bg-amber-500/[0.05] px-3 py-2 text-[11px] text-amber-200/85 flex items-start gap-1.5">
           <Unplug size={12} className="mt-px shrink-0" />
-          <span>{off.map((u) => `@${u}`).join(", ")} {off.length === 1 ? "is" : "are"} disconnected, so clips skip {off.length === 1 ? "it" : "them"}.{" "}
+          <span>{off.map((u) => `@${u.replace(/^@/, "")}`).join(", ")} {off.length === 1 ? "is" : "are"} disconnected, so clips skip {off.length === 1 ? "it" : "them"}.{" "}
             <Link href="/accounts" className="font-semibold underline underline-offset-2">Reconnect</Link></span>
         </p>
       )}
