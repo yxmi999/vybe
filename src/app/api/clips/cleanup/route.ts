@@ -16,8 +16,15 @@ async function runCleanup() {
   let res;
   try {
     res = await client.execute({
-      sql: "SELECT id, url FROM clips WHERE expires_at IS NOT NULL AND expires_at < ? LIMIT 500",
-      args: [now],
+      // Keep media a post still needs: a clip scheduled past its TTL would lose
+      // its video before going out. Drafts and failed posts hold it for 30 days.
+      sql: `SELECT c.id, c.url FROM clips c WHERE c.expires_at IS NOT NULL AND c.expires_at < ?
+            AND NOT EXISTS (
+              SELECT 1 FROM posts p WHERE instr(p.media_urls, c.url) > 0
+              AND (p.status IN ('scheduled', 'publishing')
+                   OR (p.status IN ('draft', 'failed') AND p.scheduled_at > ?)))
+            LIMIT 500`,
+      args: [now, new Date(Date.now() - 30 * 86_400_000).toISOString()],
     });
   } catch {
     return { ok: true, deleted: 0, note: "clips table not ready" };

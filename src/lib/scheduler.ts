@@ -110,7 +110,8 @@ async function claimPost(postId: number): Promise<boolean> {
 // deploy). It may or may not have gone out, so don't retry blindly.
 const STUCK_PUBLISHING_MS = 30 * 60_000;
 
-export async function runScheduler() {
+/** Publish every due post, or only one user's when `userId` is given. */
+export async function runScheduler(userId?: number) {
   const now = new Date().toISOString();
 
   await db
@@ -122,7 +123,7 @@ export async function runScheduler() {
     .select({ post: posts, account: accounts })
     .from(posts)
     .innerJoin(accounts, eq(posts.accountId, accounts.id))
-    .where(and(eq(posts.status, "scheduled"), lte(posts.scheduledAt, now)));
+    .where(and(eq(posts.status, "scheduled"), lte(posts.scheduledAt, now), userId == null ? undefined : eq(accounts.userId, userId)));
 
   for (const { post, account } of due) {
     if (!(await claimPost(post.id))) continue; // already taken by another run / Post now
@@ -205,7 +206,7 @@ async function publishClaimed(post: PostRow, account: AccountRow) {
           throw new Error(tiktokErrorMessage(err));
         }
       } else if (account.platform === "youtube") {
-        const videoPath = mediaUrls[0];
+        const videoPath = mediaUrls.find(instagram.isVideoUrl) ?? mediaUrls[0];
         if (!videoPath) throw new Error("YouTube requires a video file. Upload a video in the compose form.");
         const meta = post.metadata ? JSON.parse(post.metadata) : {};
         const title = meta.videoTitle || post.content.slice(0, 100);

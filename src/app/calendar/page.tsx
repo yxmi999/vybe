@@ -1,433 +1,272 @@
 "use client";
-import { useEffect, useState, useRef } from "react";
-import {
-  format, startOfMonth, endOfMonth, eachDayOfInterval, isSameDay,
-  addMonths, subMonths, startOfWeek, endOfWeek, setHours, setMinutes,
-} from "date-fns";
-import { ChevronLeft, ChevronRight, Plus, X, Send, Save, Loader2, ImagePlus, AlertCircle } from "lucide-react";
-import { platformIcon, safeFetch } from "@/lib/utils";
-import { postLabel } from "@/lib/post-title";
-import PageHeader from "@/components/PageHeader";
+// The month at a glance. Click a post to open it, drag it to another day to
+// move it, or press + on a day to compose for that date.
+import { useCallback, useEffect, useRef, useState } from "react";
 import Link from "next/link";
-import { uploadFile as uploadToStorage } from "@/lib/upload-client";
+import {
+  addMonths, eachDayOfInterval, endOfMonth, endOfWeek, format, isBefore, isSameDay, isSameMonth,
+  startOfDay, startOfMonth, startOfWeek, subMonths,
+} from "date-fns";
+import { AlertCircle, ChevronLeft, ChevronRight, Loader2, Plus, X } from "lucide-react";
+import { BrandIcon } from "@/components/BrandIcon";
+import PageHeader from "@/components/PageHeader";
+import PostEditModal, { type EditablePost } from "@/components/PostEditModal";
+import { PLATFORM_LABEL } from "@/lib/post-targets";
+import { composeHref, nameOf, tone } from "@/lib/post-status";
+import { cn, parseJsonResponse } from "@/lib/utils";
 
-type Post = {
-  post: { id: number; content: string; status: string; scheduledAt: string; platform: string; metadata?: string | null };
-  account: { username: string } | null;
-};
-type Account = { id: number; platform: string; username: string; isActive: boolean };
+type Row = { post: EditablePost; account: { username: string } | null };
 
-function statusBadge(status: string) {
-  const m: Record<string, string> = {
-    scheduled: "bg-blue-500/15 text-blue-400 border border-blue-500/20",
-    published:  "bg-green-500/15 text-green-400 border border-green-500/20",
-    failed:     "bg-red-500/15 text-red-400 border border-red-500/20",
-    draft:      "bg-white/[0.08] text-white/40 border border-white/[0.08]",
-  };
-  return m[status] ?? "bg-white/[0.08] text-white/40";
+const movable = (s: string) => s === "scheduled" || s === "draft";
+
+async function send(id: number, scheduledAt: string) {
+  const res = await fetch("/api/posts", {
+    method: "PATCH", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ id, scheduledAt }),
+  });
+  const data = await parseJsonResponse(res);
+  if (!res.ok) throw new Error(data.error ?? "Couldn't move this post");
 }
 
-function chipColor(status: string) {
-  const m: Record<string, string> = {
-    scheduled: "bg-sky-500/20 text-sky-200",
-    published: "bg-emerald-500/20 text-emerald-200",
-    failed:    "bg-rose-500/20 text-rose-200",
-    draft:     "bg-white/[0.08] text-white/45",
-  };
-  return m[status] ?? "bg-violet-500/20 text-violet-200";
-}
+export default function CalendarPage() {
+  const [rows, setRows] = useState<Row[]>([]);
+  const [state, setState] = useState<"loading" | "ready" | "error">("loading");
+  const [current, setCurrent] = useState(() => new Date());
+  const [selected, setSelected] = useState<Date | null>(() => new Date());
+  const [platform, setPlatform] = useState("all");
+  const [openId, setOpenId] = useState<number | null>(null);
+  const [dragId, setDragId] = useState<number | null>(null);
+  const [overDay, setOverDay] = useState<string | null>(null);
+  const [notice, setNotice] = useState<{ text: string; bad?: boolean; undo?: () => void } | null>(null);
 
-function ScheduleModal({
-  day, accounts, onClose, onSaved,
-}: {
-  day: Date; accounts: Account[]; onClose: () => void; onSaved: () => void;
-}) {
-  const fileRef = useRef<HTMLInputElement>(null);
-  const defaultTime = format(setMinutes(setHours(day, 12), 0), "HH:mm");
-  const [selectedAccounts, setSelectedAccounts] = useState<number[]>([]);
-  const [content, setContent] = useState("");
-  const [time, setTime] = useState(defaultTime);
-  const [mediaUrls, setMediaUrls] = useState<string[]>([]);
-  const [uploading, setUploading] = useState(false);
-  const [saving, setSaving] = useState(false);
-  const [error, setError] = useState("");
-
-  function toggleAccount(id: number) {
-    setSelectedAccounts((prev) => prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]);
-  }
-
-  async function uploadFile(e: React.ChangeEvent<HTMLInputElement>) {
-    const file = e.target.files?.[0];
-    if (!file) return;
-    if (file.size > 500 * 1024 * 1024) { setError("File too large (max 500 MB)"); return; }
-    setUploading(true);
+  // Counts moves starting and finishing. A refresh that overlapped one may hold
+  // the old date, so its answer is dropped.
+  const moves = useRef(0);
+  const load = useCallback(async () => {
+    const before = moves.current;
     try {
-      const url = await uploadToStorage(file, "media");
-      setMediaUrls((prev) => [...prev, url]);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "Upload failed");
-    } finally {
-      setUploading(false);
-      if (fileRef.current) fileRef.current.value = "";
+      const res = await fetch("/api/posts");
+      const data = await parseJsonResponse(res);
+      if (!res.ok || !Array.isArray(data)) throw new Error();
+      if (moves.current === before) setRows(data);
+      setState("ready");
+    } catch {
+      setState((s) => (s === "ready" ? s : "error")); // keep showing what we already have
+    }
+  }, []);
+  useEffect(() => {
+    const t = setTimeout(load, 0);
+    window.addEventListener("focus", load); // posts go out while the tab is in the background
+    return () => { clearTimeout(t); window.removeEventListener("focus", load); };
+  }, [load]);
+  useEffect(() => {
+    if (!notice) return;
+    const t = setTimeout(() => setNotice(null), 7000);
+    return () => clearTimeout(t);
+  }, [notice]);
+
+  const platforms = [...new Set(rows.map((r) => r.post.platform))];
+  const shown = platform === "all" ? rows : rows.filter((r) => r.post.platform === platform);
+  const byTime = [...shown].sort((a, b) => a.post.scheduledAt.localeCompare(b.post.scheduledAt));
+  const forDay = (d: Date) => byTime.filter((r) => isSameDay(new Date(r.post.scheduledAt), d));
+  const month = shown.filter((r) => isSameMonth(new Date(r.post.scheduledAt), current));
+  const count = (s: string) => month.filter((r) => r.post.status === s).length;
+  const days = eachDayOfInterval({
+    start: startOfWeek(startOfMonth(current), { weekStartsOn: 1 }),
+    end: endOfWeek(endOfMonth(current), { weekStartsOn: 1 }),
+  });
+  const today = startOfDay(new Date());
+  const open = rows.find((r) => r.post.id === openId);
+  const selectedRows = selected ? forDay(selected) : [];
+
+  async function moveTo(id: number, iso: string, undoable = true) {
+    const was = rows.find((r) => r.post.id === id)?.post.scheduledAt;
+    if (!was) return;
+    const place = (at: string) => setRows((rs) => rs.map((r) => (r.post.id === id ? { ...r, post: { ...r.post, scheduledAt: at } } : r)));
+    moves.current++;
+    place(iso);
+    try {
+      await send(id, iso);
+      moves.current++;
+      setNotice({ text: `Moved to ${format(new Date(iso), "EEE d MMM, HH:mm")}`, undo: undoable ? () => void moveTo(id, was, false) : undefined });
+    } catch (e) {
+      moves.current++;
+      place(was);
+      setNotice({ bad: true, text: e instanceof Error && !(e instanceof TypeError) ? e.message : "No connection, so the post wasn't moved." });
+      void load();
     }
   }
-
-  async function save(status: "scheduled" | "draft") {
-    setError("");
-    if (selectedAccounts.length === 0) { setError("Select at least one account."); return; }
-    if (!content.trim()) { setError("Write some content first."); return; }
-    const [h, m] = time.split(":").map(Number);
-    const scheduledAt = setMinutes(setHours(day, h), m).toISOString(); // local pick → UTC instant
-    setSaving(true);
-    try {
-      for (const accountId of selectedAccounts) {
-        const acc = accounts.find((a) => a.id === accountId);
-        const res = await fetch("/api/posts", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ accountId, platform: acc?.platform, content, mediaUrls, scheduledAt, status }),
-        });
-        if (!res.ok) { const d = await res.json(); throw new Error(d.error ?? "Failed to save"); }
-      }
-      onSaved(); onClose();
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "Something went wrong");
-    } finally {
-      setSaving(false);
+  function dropOn(day: Date) {
+    const row = rows.find((r) => r.post.id === dragId);
+    setDragId(null); setOverDay(null);
+    if (!row) return;
+    const from = new Date(row.post.scheduledAt);
+    if (isSameDay(from, day)) return;
+    const to = new Date(day); to.setHours(from.getHours(), from.getMinutes(), 0, 0);
+    if (to.getTime() <= new Date().getTime()) {
+      setNotice({ bad: true, text: `${format(to, "HH:mm")} has already passed on that day. Open the post to pick another time.` });
+      return;
     }
+    void moveTo(row.post.id, to.toISOString());
   }
 
+  const nav = "p-2 hover:bg-white/[0.06] rounded-lg text-white/55 hover:text-white/85 transition-colors";
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center p-4" onClick={onClose}>
-      <div className="absolute inset-0 bg-black/70 backdrop-blur-sm" />
-      <div
-        className="relative bg-d14 border border-white/[0.08] rounded-2xl shadow-2xl w-full max-w-lg max-h-[90vh] overflow-y-auto"
-        onClick={(e) => e.stopPropagation()}
-      >
-        <div className="flex items-center justify-between px-5 py-4 border-b border-white/[0.06]">
-          <div>
-            <h2 className="font-semibold text-white/80 text-sm">Schedule Post</h2>
-            <p className="text-xs text-white/30 mt-0.5">{format(day, "EEEE, MMMM d, yyyy")}</p>
-          </div>
-          <button onClick={onClose} className="p-1.5 hover:bg-white/[0.06] rounded-lg text-white/30 hover:text-white/60 transition-colors">
-            <X size={16} />
-          </button>
-        </div>
+    <div className="min-h-full bg-d0a text-white">
+      <div className="max-w-6xl mx-auto px-4 sm:px-8 py-6 sm:py-8">
+        <PageHeader
+          eyebrow="Calendar" title="Your schedule"
+          description={state === "ready" ? (
+            <span className="flex items-center flex-wrap gap-x-3 gap-y-1">
+              <span>{month.length} post{month.length !== 1 ? "s" : ""} in {format(current, "MMMM")}</span>
+              {(["scheduled", "draft", "published", "failed"] as const).filter((s) => count(s) > 0).map((s) => (
+                <span key={s} className="inline-flex items-center gap-1.5"><span className={cn("w-1.5 h-1.5 rounded-full", tone(s).dot)} />{count(s)} {tone(s).label.toLowerCase()}</span>
+              ))}
+            </span>
+          ) : "Everything you have planned, posted and drafted."}
+          actions={
+            <Link href="/compose" className="flex items-center gap-2 px-4 py-2 bg-violet-600 hover:bg-violet-500 text-white rounded-lg text-sm font-semibold transition-colors self-start">
+              <Plus size={14} /> New post
+            </Link>
+          }
+        />
 
-        <div className="p-5 space-y-4">
-          {/* Time */}
-          <div>
-            <label className="text-xs font-medium text-white/40 mb-1.5 block">Time</label>
-            <input
-              type="time"
-              value={time}
-              onChange={(e) => setTime(e.target.value)}
-              className="bg-white/[0.05] border border-white/[0.07] rounded-lg px-3 py-2 text-sm text-white/80 outline-none focus:border-violet-500/50 transition-colors"
-            />
+        {state === "error" && (
+          <div role="alert" className="mb-4 flex items-center gap-3 rounded-xl border border-red-500/25 bg-red-500/[0.08] px-4 py-3 text-[13px] text-red-200">
+            <AlertCircle size={15} className="flex-shrink-0" /> <span className="flex-1">Your posts couldn&apos;t be loaded. They&apos;re safe; this is a connection problem.</span>
+            <button type="button" onClick={() => { setState("loading"); void load(); }} className="font-semibold text-white hover:underline">Try again</button>
           </div>
+        )}
 
-          {/* Accounts */}
-          <div>
-            <label className="text-xs font-medium text-white/40 mb-1.5 block">Post to</label>
-            {accounts.length === 0 ? (
-              <p className="text-sm text-white/30">No active accounts. <a href="/accounts" className="text-violet-400 hover:text-violet-300">Connect one first.</a></p>
-            ) : (
-              <div className="flex flex-wrap gap-2">
-                {accounts.map((acc) => (
-                  <button
-                    key={acc.id}
-                    type="button"
-                    onClick={() => toggleAccount(acc.id)}
-                    className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg border text-xs font-medium transition-colors ${
-                      selectedAccounts.includes(acc.id)
-                        ? "bg-violet-600 border-violet-600 text-white"
-                        : "bg-white/[0.04] border-white/[0.07] text-white/40 hover:border-white/[0.15] hover:text-white/60"
-                    }`}
-                  >
-                    <span>{platformIcon(acc.platform)}</span>
-                    @{acc.username}
+        <div className="bg-d12 border border-white/[0.06] rounded-2xl overflow-hidden">
+          <div className="flex flex-wrap items-center gap-2 px-3 sm:px-5 py-3 border-b border-white/[0.05]">
+            <h2 className="font-semibold text-white/85 text-base mr-auto flex items-center gap-2">
+              {format(current, "MMMM yyyy")} {state === "loading" && <Loader2 size={14} className="animate-spin text-white/45" />}
+            </h2>
+            {platforms.length > 1 && (
+              <div className="flex gap-1 mr-2" role="radiogroup" aria-label="Show platform">
+                {["all", ...platforms].map((p) => (
+                  <button key={p} type="button" role="radio" aria-checked={platform === p} aria-label={p === "all" ? "All platforms" : PLATFORM_LABEL[p] ?? p} title={p === "all" ? "All platforms" : PLATFORM_LABEL[p] ?? p}
+                    onClick={() => setPlatform(p)}
+                    className={cn("h-8 min-w-8 px-2 flex items-center justify-center rounded-lg text-[12px] font-medium transition-colors", platform === p ? "bg-white/[0.12] text-white" : "text-white/50 hover:bg-white/[0.05]")}>
+                    {p === "all" ? "All" : <BrandIcon platform={p} size={13} />}
                   </button>
                 ))}
               </div>
             )}
+            <button type="button" onClick={() => { setCurrent(new Date()); setSelected(new Date()); }} className="px-2.5 py-2 text-[12px] font-medium text-white/60 hover:text-white/90 hover:bg-white/[0.06] rounded-lg">Today</button>
+            <button type="button" aria-label="Previous month" onClick={() => setCurrent(subMonths(current, 1))} className={nav}><ChevronLeft size={16} /></button>
+            <button type="button" aria-label="Next month" onClick={() => setCurrent(addMonths(current, 1))} className={nav}><ChevronRight size={16} /></button>
           </div>
 
-          {/* Content */}
-          <div>
-            <label className="text-xs font-medium text-white/40 mb-1.5 block">Content</label>
-            <textarea
-              value={content}
-              onChange={(e) => setContent(e.target.value)}
-              placeholder="What do you want to share?"
-              rows={4}
-              maxLength={2200}
-              className="w-full bg-white/[0.05] border border-white/[0.07] rounded-lg px-3 py-2 text-sm text-white/80 resize-none outline-none focus:border-violet-500/50 placeholder:text-white/20 transition-colors"
-            />
-            <div className="flex items-center justify-between mt-1.5">
-              <button
-                type="button"
-                onClick={() => fileRef.current?.click()}
-                disabled={uploading}
-                className="flex items-center gap-1.5 text-xs text-white/30 hover:text-white/60 px-2 py-1 rounded hover:bg-white/[0.05] transition-colors"
-              >
-                <ImagePlus size={12} />
-                {uploading ? "Uploading…" : "Add Media"}
-              </button>
-              <input ref={fileRef} type="file" accept="image/*,video/*" className="hidden" onChange={uploadFile} />
-              <span className={`text-xs font-mono ${content.length > 280 ? "text-amber-400" : "text-white/20"}`}>
-                {content.length}/280
-              </span>
-            </div>
-            {mediaUrls.length > 0 && (
-              <div className="flex flex-wrap gap-2 mt-2">
-                {mediaUrls.map((url, i) => (
-                  <div key={i} className="relative group">
-                    <img src={url} alt="" className="w-14 h-14 object-cover rounded-lg border border-white/[0.08]" />
-                    <button
-                      onClick={() => setMediaUrls((prev) => prev.filter((_, j) => j !== i))}
-                      className="absolute -top-1.5 -right-1.5 bg-red-500 text-white rounded-full w-4 h-4 flex items-center justify-center hover-reveal transition-opacity"
-                    >
-                      <X size={9} />
-                    </button>
-                  </div>
-                ))}
-              </div>
-            )}
-          </div>
-
-          {error && (
-            <div className="flex items-center gap-2 text-xs text-red-400 bg-red-500/10 border border-red-500/20 rounded-lg px-3 py-2.5">
-              <AlertCircle size={13} className="flex-shrink-0" />
-              {error}
-            </div>
-          )}
-
-          <div className="flex gap-2">
-            <button
-              type="button"
-              onClick={() => save("draft")}
-              disabled={saving}
-              className="flex-1 flex items-center justify-center gap-2 px-4 py-2.5 bg-white/[0.05] border border-white/[0.07] text-white/60 rounded-xl text-sm font-medium hover:bg-white/[0.08] disabled:opacity-50 transition-colors"
-            >
-              <Save size={13} /> Save Draft
-            </button>
-            <button
-              type="button"
-              onClick={() => save("scheduled")}
-              disabled={saving}
-              className="flex-1 flex items-center justify-center gap-2 px-4 py-2.5 bg-violet-600 hover:bg-violet-500 text-white rounded-xl text-sm font-medium disabled:opacity-50 transition-colors"
-            >
-              {saving ? <Loader2 size={13} className="animate-spin" /> : <Send size={13} />}
-              {saving ? "Saving…" : "Schedule"}
-            </button>
-          </div>
-
-          <p className="text-center text-xs text-white/20">
-            Need more options?{" "}
-            <Link href={`/compose?date=${format(day, "yyyy-MM-dd")}&time=${time}`} className="text-violet-400 hover:text-violet-300">
-              Open full composer
-            </Link>
-          </p>
-        </div>
-      </div>
-    </div>
-  );
-}
-
-export default function CalendarPage() {
-  const [posts, setPosts] = useState<Post[]>([]);
-  const [accounts, setAccounts] = useState<Account[]>([]);
-  const [current, setCurrent] = useState(new Date());
-  const [selected, setSelected] = useState<Date | null>(null);
-  const [modalDay, setModalDay] = useState<Date | null>(null);
-
-  function loadPosts() { safeFetch("/api/posts", undefined, []).then(setPosts); }
-
-  useEffect(() => {
-    loadPosts();
-    safeFetch<Account[]>("/api/accounts", undefined, []).then((data) => setAccounts(data.filter((a) => a.isActive)));
-  }, []);
-
-  const monthStart = startOfMonth(current);
-  const days = eachDayOfInterval({
-    start: startOfWeek(monthStart, { weekStartsOn: 1 }),
-    end: endOfWeek(endOfMonth(current), { weekStartsOn: 1 }),
-  });
-
-  function postsForDay(day: Date) { return posts.filter((p) => isSameDay(new Date(p.post.scheduledAt), day)); }
-  const selectedPosts = selected ? postsForDay(selected) : [];
-
-  const monthPosts = posts.filter((p) => {
-    const d = new Date(p.post.scheduledAt);
-    return d.getMonth() === current.getMonth() && d.getFullYear() === current.getFullYear();
-  });
-  const monthStat = (s: string) => monthPosts.filter((p) => p.post.status === s).length;
-
-  async function deletePost(id: number) {
-    await fetch("/api/posts", { method: "DELETE", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ id }) });
-    loadPosts();
-  }
-
-  return (
-    <div className="min-h-full bg-d0a text-white">
-      <div className="max-w-5xl mx-auto px-4 sm:px-8 py-6 sm:py-8">
-        <PageHeader
-          eyebrow="Calendar"
-          title="Your schedule"
-          description={
-            <span className="flex items-center flex-wrap gap-x-3 gap-y-1">
-              <span>{monthPosts.length} post{monthPosts.length !== 1 ? "s" : ""} in {format(current, "MMMM")}</span>
-              {monthStat("scheduled") > 0 && <span className="text-sky-300/70">{monthStat("scheduled")} scheduled</span>}
-              {monthStat("published") > 0 && <span className="text-emerald-300/70">{monthStat("published")} published</span>}
-              {monthStat("failed") > 0 && <span className="text-rose-300/70">{monthStat("failed")} failed</span>}
-            </span>
-          }
-          actions={
-            <Link href="/compose" className="flex items-center gap-2 px-4 py-2 bg-violet-600 hover:bg-violet-500 text-white rounded-lg text-sm font-semibold transition-colors shadow-[0_0_20px_rgba(51,92,186,0.25)] self-start">
-              <Plus size={14} /> New Post
-            </Link>
-          }
-        />
-
-        <div className="bg-d12 border border-white/[0.06] rounded-2xl overflow-hidden">
-          {/* Month nav */}
-          <div className="flex items-center justify-between px-4 sm:px-5 py-3 border-b border-white/[0.05]">
-            <h2 className="font-semibold text-white/80 text-base">{format(current, "MMMM yyyy")}</h2>
-            <div className="flex items-center gap-1">
-              <button onClick={() => setCurrent(new Date())} className="px-2.5 py-1.5 mr-1 text-[11px] font-medium text-white/45 hover:text-white/75 hover:bg-white/[0.06] rounded-lg transition-colors">
-                Today
-              </button>
-              <button onClick={() => setCurrent(subMonths(current, 1))} className="p-1.5 hover:bg-white/[0.06] rounded-lg text-white/40 hover:text-white/70 transition-colors">
-                <ChevronLeft size={16} />
-              </button>
-              <button onClick={() => setCurrent(addMonths(current, 1))} className="p-1.5 hover:bg-white/[0.06] rounded-lg text-white/40 hover:text-white/70 transition-colors">
-                <ChevronRight size={16} />
-              </button>
-            </div>
-          </div>
-
-          {/* Weekday labels */}
           <div className="grid grid-cols-7 border-b border-white/[0.04]">
-            {["Mon","Tue","Wed","Thu","Fri","Sat","Sun"].map((d) => (
-              <div key={d} className="py-2.5 text-center text-[10px] font-semibold text-white/20 uppercase tracking-widest">{d}</div>
+            {["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"].map((d) => (
+              <div key={d} className="py-2.5 text-center text-[11px] font-medium text-white/50">{d}</div>
             ))}
           </div>
 
-          {/* Day grid */}
           <div className="grid grid-cols-7">
             {days.map((day) => {
-              const dayPosts = postsForDay(day);
-              const isCurrentMonth = day.getMonth() === current.getMonth();
-              const isSelected = selected && isSameDay(day, selected);
-              const isToday = isSameDay(day, new Date());
-
+              const list = forDay(day);
+              const key = format(day, "yyyy-MM-dd");
+              const past = isBefore(day, today);
+              const isNow = isSameDay(day, today);
+              const isSelected = !!selected && isSameDay(day, selected);
               return (
-                <button
-                  key={day.toISOString()}
-                  onClick={() => setSelected(isSelected ? null : day)}
-                  className={`group min-h-[84px] sm:min-h-[96px] p-1.5 sm:p-2 text-left border-b border-r border-white/[0.04] transition-colors relative last:border-r-0 ${
-                    isSelected ? "bg-violet-600/10 ring-1 ring-inset ring-violet-500/30" : "hover:bg-white/[0.025]"
-                  } ${!isCurrentMonth ? "opacity-40" : ""} ${isToday ? "bg-violet-500/[0.04]" : ""}`}
-                >
-                  <div className="flex items-start justify-between mb-1">
-                    <span className={`text-xs font-semibold w-6 h-6 flex items-center justify-center rounded-full tabular-nums ${
-                      isToday ? "bg-violet-600 text-white shadow-[0_0_10px_rgba(51,92,186,0.5)]" : isCurrentMonth ? "text-white/55" : "text-white/30"
-                    }`}>
+                <div key={key} data-day={key}
+                  onClick={() => setSelected(day)}
+                  onDragOver={(e) => { if (dragId != null && !past) { e.preventDefault(); if (overDay !== key) setOverDay(key); } }}
+                  onDrop={(e) => { e.preventDefault(); dropOn(day); }}
+                  className={cn(
+                    "group relative min-w-0 min-h-[64px] sm:min-h-[112px] p-1 sm:p-2 border-b border-r border-white/[0.04] [&:nth-child(7n)]:border-r-0 cursor-pointer transition-colors",
+                    overDay === key && dragId != null ? "bg-violet-600/20 ring-2 ring-inset ring-violet-400/60"
+                      : isSelected ? "bg-violet-600/10 ring-1 ring-inset ring-violet-500/40" : "hover:bg-white/[0.025]",
+                    !isSameMonth(day, current) && "opacity-45",
+                    dragId != null && past && "opacity-25",
+                  )}>
+                  <div className="flex items-center justify-between mb-1">
+                    <button type="button" aria-pressed={isSelected} aria-label={`${format(day, "EEEE d MMMM")}, ${list.length} post${list.length === 1 ? "" : "s"}`}
+                      className={cn("text-xs font-semibold w-6 h-6 rounded-full tabular-nums", isNow ? "bg-violet-600 text-white" : "text-white/65")}>
                       {format(day, "d")}
-                    </span>
-                    {isCurrentMonth && (
-                      <span
-                        role="button"
-                        onClick={(e) => { e.stopPropagation(); setModalDay(day); }}
-                        className="hover-reveal transition-opacity w-5 h-5 flex items-center justify-center rounded-md bg-violet-600/20 hover:bg-violet-600/40 text-violet-300"
-                      >
-                        <Plus size={10} />
-                      </span>
+                    </button>
+                    {!past && (
+                      <Link href={composeHref(day)} onClick={(e) => e.stopPropagation()} aria-label={`New post on ${format(day, "d MMMM")}`} title="New post"
+                        className="hidden sm:flex hover-reveal w-6 h-6 items-center justify-center rounded-md bg-violet-600/25 hover:bg-violet-600/50 text-violet-200 transition">
+                        <Plus size={12} />
+                      </Link>
                     )}
                   </div>
-                  <div className="space-y-0.5">
-                    {dayPosts.slice(0, 3).map(({ post }) => (
-                      <div
-                        key={post.id}
-                        className={`text-[9px] px-1.5 py-0.5 rounded truncate font-medium ${chipColor(post.status)}`}
-                      >
-                        {platformIcon(post.platform)} {postLabel(post).slice(0, 16) || "post"}
-                      </div>
+                  {/* Phones: dots here, the full list below. */}
+                  <div className="flex sm:hidden flex-wrap gap-1 px-1">
+                    {list.slice(0, 6).map(({ post }) => <span key={post.id} className={cn("w-1.5 h-1.5 rounded-full", tone(post.status).dot)} />)}
+                  </div>
+                  <div className="hidden sm:block space-y-1">
+                    {list.slice(0, 3).map(({ post, account }) => (
+                      <button key={post.id} type="button" draggable={movable(post.status)}
+                        onDragStart={(e) => { e.dataTransfer.effectAllowed = "move"; e.dataTransfer.setData("text/plain", String(post.id)); setDragId(post.id); }}
+                        onDragEnd={() => { setDragId(null); setOverDay(null); }}
+                        onClick={(e) => { e.stopPropagation(); setSelected(day); setOpenId(post.id); }}
+                        title={`${tone(post.status).label} · @${account?.username ?? "unknown"} · ${nameOf(post)}`}
+                        className={cn("w-full flex items-center gap-1.5 px-1.5 py-1 rounded-md text-left text-[11px] leading-tight hover:brightness-125 transition", tone(post.status).chip,
+                          movable(post.status) && "cursor-grab active:cursor-grabbing", dragId === post.id && "opacity-40")}>
+                        <BrandIcon platform={post.platform} size={11} className="flex-shrink-0" />
+                        <span className="tabular-nums opacity-80 flex-shrink-0">{format(new Date(post.scheduledAt), "HH:mm")}</span>
+                        <span className="truncate">{nameOf(post)}</span>
+                      </button>
                     ))}
-                    {dayPosts.length > 3 && (
-                      <div className="text-[9px] text-white/30 px-1 font-medium">+{dayPosts.length - 3} more</div>
-                    )}
+                    {list.length > 3 && <p className="text-[11px] text-white/55 px-1.5">+{list.length - 3} more</p>}
                   </div>
-                </button>
+                </div>
               );
             })}
           </div>
         </div>
+        <p className="hidden sm:block mt-2.5 text-[12px] text-white/50">Click a post to edit it, or drag it to another day to move it.</p>
 
-        {/* Selected day panel */}
         {selected && (
-          <div className="mt-4 bg-d12 border border-white/[0.06] rounded-2xl overflow-hidden">
-            <div className="px-5 py-3.5 border-b border-white/[0.05] flex items-center justify-between">
-              <span className="text-sm font-semibold text-white/70">
-                {format(selected, "EEEE, MMMM d")}
-                <span className="text-white/30 font-normal ml-1.5">
-                  · {selectedPosts.length} post{selectedPosts.length !== 1 ? "s" : ""}
-                </span>
-              </span>
-              <button
-                onClick={() => setModalDay(selected)}
-                className="flex items-center gap-1.5 text-xs font-medium text-violet-400 hover:text-violet-300 px-3 py-1.5 rounded-lg hover:bg-violet-500/10 transition-colors"
-              >
-                <Plus size={12} /> Schedule for this day
-              </button>
+          <section className="mt-4 bg-d12 border border-white/[0.06] rounded-2xl overflow-hidden" aria-label={format(selected, "EEEE d MMMM")}>
+            <div className="px-4 sm:px-5 py-3.5 border-b border-white/[0.05] flex items-center justify-between gap-3">
+              <h2 className="text-sm font-semibold text-white/80">
+                {format(selected, "EEEE d MMMM")} <span className="text-white/50 font-normal">· {selectedRows.length} post{selectedRows.length !== 1 ? "s" : ""}</span>
+              </h2>
+              {!isBefore(selected, today) && (
+                <Link href={composeHref(selected)} className="flex items-center gap-1.5 text-[13px] font-medium text-violet-300 hover:text-violet-200 px-3 py-1.5 rounded-lg hover:bg-violet-500/10">
+                  <Plus size={13} /> Add post
+                </Link>
+              )}
             </div>
-
-            {selectedPosts.length === 0 ? (
-              <div className="px-6 py-10 text-center">
-                <p className="text-white/25 text-sm mb-3">No posts scheduled for this day.</p>
-                <button
-                  onClick={() => setModalDay(selected)}
-                  className="inline-flex items-center gap-2 px-4 py-2 bg-violet-600 hover:bg-violet-500 text-white rounded-lg text-sm font-medium transition-colors"
-                >
-                  <Plus size={13} /> Schedule a post
-                </button>
-              </div>
+            {selectedRows.length === 0 ? (
+              <p className="px-6 py-8 text-center text-white/50 text-sm">{state === "loading" ? "Loading…" : isBefore(selected, today) ? "Nothing went out this day." : "Nothing planned yet."}</p>
             ) : (
-              <div>
-                {selectedPosts.map(({ post, account }) => (
-                  <div key={post.id} className="flex items-center gap-3 px-5 py-3.5 border-b border-white/[0.04] hover:bg-white/[0.02] group transition-colors last:border-0">
-                    <span className="text-base">{platformIcon(post.platform)}</span>
-                    <div className="flex-1 min-w-0">
-                      <p className="text-sm text-white/65 truncate">{postLabel(post) || "Video post"}</p>
-                      <p className="text-[11px] text-white/25 mt-0.5">
-                        @{account?.username ?? "unknown"} · {format(new Date(post.scheduledAt), "HH:mm")}
-                      </p>
-                    </div>
-                    <span className={`text-[10px] px-2 py-0.5 rounded-full font-medium capitalize ${statusBadge(post.status)}`}>
-                      {post.status}
-                    </span>
-                    <button
-                      onClick={() => deletePost(post.id)}
-                      className="hover-reveal transition-opacity p-1.5 text-white/25 hover:text-red-400 hover:bg-red-500/10 rounded-lg"
-                    >
-                      <X size={13} />
+              <ul className="divide-y divide-white/[0.04]">
+                {selectedRows.map(({ post, account }) => (
+                  <li key={post.id}>
+                    <button type="button" onClick={() => setOpenId(post.id)} className="w-full flex items-center gap-3 px-4 sm:px-5 py-3.5 text-left hover:bg-white/[0.03] transition-colors">
+                      <span className="text-[13px] tabular-nums text-white/70 w-11 flex-shrink-0">{format(new Date(post.scheduledAt), "HH:mm")}</span>
+                      <BrandIcon platform={post.platform} size={16} className="flex-shrink-0" />
+                      <span className="flex-1 min-w-0">
+                        <span className="block text-sm text-white/85 truncate">{nameOf(post)}</span>
+                        <span className={cn("block text-[12px] truncate", post.status === "failed" ? "text-red-300/90" : "text-white/50")}>
+                          {post.status === "failed" && post.errorMessage ? post.errorMessage : `@${account?.username ?? "unknown"}`}
+                        </span>
+                      </span>
+                      <span className={cn("text-[11px] px-2 py-0.5 rounded-full font-medium flex-shrink-0", tone(post.status).chip)}>{tone(post.status).label}</span>
                     </button>
-                  </div>
+                  </li>
                 ))}
-              </div>
+              </ul>
             )}
-          </div>
+          </section>
         )}
       </div>
 
-      {modalDay && (
-        <ScheduleModal
-          day={modalDay}
-          accounts={accounts}
-          onClose={() => setModalDay(null)}
-          onSaved={loadPosts}
-        />
+      {notice && (
+        <div role="status" className={cn("fixed bottom-5 left-1/2 -translate-x-1/2 z-40 w-max max-w-[92vw] flex items-center gap-3 rounded-xl border px-4 py-3 text-[13px] shadow-2xl bg-d14", notice.bad ? "border-red-500/40 text-red-200" : "border-white/[0.12] text-white/85")}>
+          <span>{notice.text}</span>
+          {notice.undo && <button type="button" onClick={notice.undo} className="font-semibold text-violet-300 hover:text-violet-200">Undo</button>}
+          <button type="button" aria-label="Dismiss" onClick={() => setNotice(null)} className="text-white/50 hover:text-white"><X size={14} /></button>
+        </div>
       )}
+      {open && <PostEditModal key={open.post.id} post={open.post} username={open.account?.username} onClose={() => setOpenId(null)} onChanged={load} />}
     </div>
   );
 }

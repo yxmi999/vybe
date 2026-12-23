@@ -382,9 +382,18 @@ function ClipsInner() {
       .then((d) => {
         if (typeof d?.id !== "number") return;
         setUserId(d.id);
-        setDrafts(listDrafts<EditSessionData>(d.id));
+        const saved = listDrafts<EditSessionData>(d.id);
+        setDrafts(saved);
+        // ?draft= opens one straight from the dashboard.
+        const wanted = new URLSearchParams(window.location.search).get("draft");
+        if (!wanted) return;
+        const draft = saved.find((x) => x.id === wanted);
+        if (draft) openDraft(draft);
+        else setFetchError("That project is no longer saved in this browser.");
+        router.replace("/clips");
       })
       .catch(() => {});
+  // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
   function saveDraftNow() {
     if (userId == null || !clip || !draftIdRef.current) return;
@@ -801,7 +810,7 @@ function ClipsInner() {
   // A background export still running from an earlier visit: reopen that
   // project and keep waiting for it. Skipped when the URL opens something else.
   useEffect(() => {
-    if (searchParams.get("resume") || searchParams.get("gen") || searchParams.get("url")) return;
+    if (searchParams.get("draft") || searchParams.get("resume") || searchParams.get("gen") || searchParams.get("url")) return;
     const rec = loadPendingRender<EditSessionData>();
     if (!rec) return;
     const t = setTimeout(() => {

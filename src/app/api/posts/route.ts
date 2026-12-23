@@ -1,7 +1,8 @@
 import { NextRequest, NextResponse } from "next/server";
 import { db } from "@/lib/db";
 import { posts, accounts, publicAccountColumns } from "@/lib/schema";
-import { eq, and, desc } from "drizzle-orm";
+import { eq, and, desc, inArray, ne } from "drizzle-orm";
+import { CAPTION_LIMIT, PLATFORM_LABEL } from "@/lib/post-targets";
 import { getServerSession } from "@/lib/auth";
 import { publishPostNow } from "@/lib/scheduler";
 
@@ -81,7 +82,9 @@ export async function DELETE(req: NextRequest) {
     .limit(1);
   if (!post) return NextResponse.json({ error: "Not found" }, { status: 404 });
 
-  await db.delete(posts).where(eq(posts.id, id));
+  // Not while it's uploading: it would go out with no record left of it.
+  const gone = await db.delete(posts).where(and(eq(posts.id, id), ne(posts.status, "publishing"))).returning({ id: posts.id });
+  if (!gone.length) return NextResponse.json({ error: "This post is going out right now, so it can't be deleted." }, { status: 409 });
   return NextResponse.json({ ok: true });
 }
 
@@ -93,7 +96,7 @@ export async function PATCH(req: NextRequest) {
 
   // Join to verify ownership, as DELETE does.
   const [owned] = await db
-    .select({ id: posts.id })
+    .select({ id: posts.id, platform: posts.platform })
     .from(posts)
     .innerJoin(accounts, and(eq(posts.accountId, accounts.id), eq(accounts.userId, session.userId)))
     .where(eq(posts.id, id))
@@ -117,8 +120,23 @@ export async function PATCH(req: NextRequest) {
     updates.status = body.status;
   }
   if (body.errorMessage === null) updates.errorMessage = null;
+  const limit = CAPTION_LIMIT[owned.platform];
+  if (updates.content && limit && updates.content.length > limit) {
+    return NextResponse.json({ error: `The caption is over ${PLATFORM_LABEL[owned.platform]}'s ${limit} character limit.` }, { status: 400 });
+  }
+  const publishNow = body.publishNow === true;
+  if (publishNow) Object.assign(updates, { status: "scheduled", scheduledAt: new Date().toISOString(), errorMessage: null });
   if (Object.keys(updates).length === 0) return NextResponse.json({ ok: true });
 
-  await db.update(posts).set(updates).where(eq(posts.id, id));
+  // Checked inside the UPDATE: the scheduler may have taken the post since the
+  // page loaded, and putting a sent post back to "scheduled" would post it twice.
+  const changed = await db.update(posts).set(updates)
+    .where(and(eq(posts.id, id), inArray(posts.status, ["scheduled", "draft", "failed"])))
+    .returning({ id: posts.id });
+  if (!changed.length) return NextResponse.json({ error: "This post has already gone out, so it can't be changed." }, { status: 409 });
+  if (publishNow) {
+    const after = await publishPostNow(id);
+    return NextResponse.json({ ok: true, post: after && { status: after.status, errorMessage: after.errorMessage } });
+  }
   return NextResponse.json({ ok: true });
 }

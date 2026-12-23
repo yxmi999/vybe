@@ -13,6 +13,7 @@ export const maxDuration = 300;
 
 const CAPTION_LIMITS: Record<string, number> = { twitter: 280, tiktok: 2200, instagram: 2200, youtube: 5000 };
 const MAX_ITEMS = 20;
+const UUID = /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
 
 type Item = {
   accountId: number;
@@ -21,6 +22,15 @@ type Item = {
   scheduledAt?: string;
   publishNow?: boolean;
 };
+
+const summary = (p: typeof posts.$inferSelect) => ({
+  postId: p.id,
+  accountId: p.accountId,
+  platform: p.platform,
+  status: p.status,
+  scheduledAt: p.scheduledAt,
+  errorMessage: p.errorMessage,
+});
 
 export async function POST(req: NextRequest) {
   const session = await getServerSession();
@@ -37,6 +47,16 @@ export async function POST(req: NextRequest) {
   const owned = await db.select().from(accounts)
     .where(and(eq(accounts.userId, session.userId), inArray(accounts.id, ids)));
   const byId = new Map(owned.map((a) => [a.id, a]));
+
+  // Sending again after a lost response must not post twice. The browser reuses
+  // its request id (stored as the group id), so report what already happened.
+  const requestId = typeof body.requestId === "string" && UUID.test(body.requestId) ? body.requestId : null;
+  if (requestId) {
+    const earlier = await db.select({ post: posts }).from(posts)
+      .innerJoin(accounts, and(eq(posts.accountId, accounts.id), eq(accounts.userId, session.userId)))
+      .where(eq(posts.groupId, requestId));
+    if (earlier.length) return NextResponse.json({ groupId: requestId, repeated: true, results: earlier.map((r) => summary(r.post)) });
+  }
 
   // Validate everything before writing anything, so a bad row can't leave a
   // half-created group behind.
@@ -63,20 +83,13 @@ export async function POST(req: NextRequest) {
     });
   }
 
-  const groupId = rows.length > 1 ? randomUUID() : null;
+  const groupId = requestId ?? (rows.length > 1 ? randomUUID() : null);
   const inserted = await db.insert(posts).values(rows.map((r) => ({ ...r, groupId }))).returning();
 
   // "Now" items publish in parallel inside this request; the rest wait for the scheduler.
   const results = await Promise.all(inserted.map(async (row, i) => {
     const after = items[i].publishNow ? (await publishPostNow(row.id)) ?? row : row;
-    return {
-      postId: after.id,
-      accountId: after.accountId,
-      platform: after.platform,
-      status: after.status,
-      scheduledAt: after.scheduledAt,
-      errorMessage: after.errorMessage,
-    };
+    return summary(after);
   }));
 
   return NextResponse.json({ groupId, results });

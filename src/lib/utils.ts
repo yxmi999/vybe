@@ -8,6 +8,7 @@ export async function safeFetch<T = unknown>(
 ): Promise<T> {
   try {
     const res = await fetch(input, init);
+    if (!res.ok) return fallback as T; // an { error } body would pass for the data
     const text = await res.text();
     if (!text) return fallback as T;
     return JSON.parse(text) as T;
