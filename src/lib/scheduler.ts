@@ -205,7 +205,7 @@ async function publishClaimed(post: PostRow, account: AccountRow) {
           throw new Error(tiktokErrorMessage(err));
         }
       } else if (account.platform === "youtube") {
-        const videoPath = mediaUrls[0];
+        const videoPath = mediaUrls.find(instagram.isVideoUrl) ?? mediaUrls[0];
         if (!videoPath) throw new Error("YouTube requires a video file. Upload a video in the compose form.");
         const meta = post.metadata ? JSON.parse(post.metadata) : {};
         const title = meta.videoTitle || post.content.slice(0, 100);

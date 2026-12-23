@@ -27,16 +27,16 @@ const safeName = (name: string) => name.replace(/[^a-zA-Z0-9._-]/g, "_").slice(-
  * re-upload of an already-counted clip, "media" = a post attachment.
  * Throws with a readable message on failure.
  */
-export async function uploadFile(file: File | Blob, kind: UploadKind, name = (file as File).name ?? "file"): Promise<string> {
+export async function uploadFile(file: File | Blob, kind: UploadKind, name = (file as File).name ?? "file", onProgress?: (percent: number) => void): Promise<string> {
   try {
-    return await doUpload(file, kind, name);
+    return await doUpload(file, kind, name, onProgress);
   } catch (e) {
     handlePlanLimit(e); // quota hit → upgrade dialog (the caller still gets the error)
     throw e;
   }
 }
 
-async function doUpload(file: File | Blob, kind: UploadKind, name: string): Promise<string> {
+async function doUpload(file: File | Blob, kind: UploadKind, name: string, onProgress?: (percent: number) => void): Promise<string> {
   if (await directAvailable()) {
     const { upload } = await import("@vercel/blob/client");
     const blob = await upload(`${kind}/${Date.now()}-${safeName(name)}`, file, {
@@ -44,6 +44,7 @@ async function doUpload(file: File | Blob, kind: UploadKind, name: string): Prom
       handleUploadUrl: "/api/blob-upload",
       clientPayload: JSON.stringify({ kind }),
       contentType: file.type || undefined,
+      onUploadProgress: onProgress && ((p) => onProgress(p.percentage)),
       // Big videos go up in parts (faster, resumable per part).
       multipart: file.size > 50 * 1024 * 1024,
     });

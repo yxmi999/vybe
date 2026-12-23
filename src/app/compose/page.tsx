@@ -19,6 +19,7 @@ import { BrandIcon } from "@/components/BrandIcon";
 import { uploadFile as uploadToStorage } from "@/lib/upload-client";
 import TikTokPostModal from "@/components/TikTokPostModal";
 import { loadEditSession, deleteEditSession } from "@/lib/edit-session";
+import { loadComposeDraft, saveComposeDraft } from "@/lib/compose-draft";
 import { CAPTION_LIMIT, PLATFORM_LABEL } from "@/lib/post-targets";
 import { cn, safeFetch } from "@/lib/utils";
 
@@ -26,7 +27,22 @@ type Account = { id: number; platform: string; username: string; isActive: boole
 type When = "now" | "schedule" | "custom";
 type Result = { postId: number; accountId: number | null; platform: string; status: string | null; scheduledAt: string; errorMessage: string | null };
 
+// crypto.randomUUID only exists on https and localhost.
+const newId = (): string => crypto.randomUUID?.()
+  ?? "10000000-1000-4000-8000-100000000000".replace(/[018]/g, (c) => (+c ^ (crypto.getRandomValues(new Uint8Array(1))[0] & (15 >> (+c / 4)))).toString(16));
+
+/** Everything worth restoring after a refresh. */
+type Draft = {
+  requestId: string; editSessionId: string | null;
+  selected: number[]; mediaUrls: string[]; content: string; overrides: Record<string, string>; videoTitle: string;
+  isShort: boolean; ytTags: string; ytCategory: string; ytPrivacy: "public" | "private" | "unlisted";
+  igType: "reel" | "post"; tiktokMode: "inbox" | "direct";
+  when: When; scheduledAt: string; customTimes: Record<number, string>;
+};
+const hasWork = (d: Draft) => !!(d.mediaUrls.length || d.content.trim() || d.videoTitle.trim() || Object.values(d.overrides).some((v) => v.trim()));
+
 const PLATFORM_ORDER = ["youtube", "tiktok", "instagram", "twitter"];
+const NO_ANSWER = "No answer from the server, so we can't tell whether this went through. Press the button again to check. It won't post twice.";
 const STAGGERS = [15, 30, 60, 120] as const;
 
 function isVideoUrl(url: string) {
@@ -49,7 +65,7 @@ function friendlyTime(iso: string | Date) {
 // ─── Small building blocks ──────────────────────────────────────────────────
 
 const inputCls =
-  "w-full bg-white/[0.04] border border-white/[0.08] rounded-lg px-3 py-2 text-sm text-white/85 outline-none focus:border-violet-500/50 focus:bg-white/[0.06] transition-colors placeholder:text-white/20";
+  "w-full bg-white/[0.04] border border-white/[0.08] rounded-lg px-3 py-2 text-sm text-white/85 outline-none focus:border-violet-500/50 focus:bg-white/[0.06] transition-colors placeholder:text-white/40";
 const chip = (on: boolean) => cn(
   "rounded-lg text-xs font-medium border transition-colors",
   on ? "bg-violet-600/15 border-violet-500/40 text-white" : "border-white/[0.08] text-white/50 hover:text-white/80 hover:border-white/[0.15]",
@@ -68,8 +84,8 @@ function Section({ n, icon: Icon, title, hint, aside, done, children }: {
           {done ? <CheckCircle2 size={13} /> : n}
         </span>
         <div className="min-w-0 flex-1">
-          <h2 className="text-[15px] font-semibold text-white/90 flex items-center gap-2"><Icon size={14} className="text-white/35" /> {title}</h2>
-          {hint && <p className="text-[11px] text-white/35 mt-0.5">{hint}</p>}
+          <h2 className="text-[15px] font-semibold text-white/90 flex items-center gap-2"><Icon size={14} className="text-white/50" /> {title}</h2>
+          {hint && <p className="text-[11px] text-white/50 mt-0.5">{hint}</p>}
         </div>
         {aside}
       </header>
@@ -93,7 +109,7 @@ function Toggle({ on, onChange, label, hint }: { on: boolean; onChange: (v: bool
       className="w-full flex items-center justify-between gap-3 rounded-lg border border-white/[0.07] px-3 py-2.5 text-left hover:bg-white/[0.02] transition-colors">
       <span className="min-w-0">
         <span className="block text-[13px] font-medium text-white/80">{label}</span>
-        {hint && <span className="block text-[11px] text-white/30">{hint}</span>}
+        {hint && <span className="block text-[11px] text-white/50">{hint}</span>}
       </span>
       <span className={cn("relative w-9 h-5 rounded-full transition-colors shrink-0", on ? "bg-violet-600" : "bg-white/15")}>
         <span className={cn("absolute top-0.5 w-4 h-4 rounded-full bg-white transition-all", on ? "left-[18px]" : "left-0.5")} />
@@ -111,7 +127,7 @@ function PlatformPanel({ platform, title, children }: { platform: string; title?
         <span className="flex items-center gap-2 text-[13px] font-semibold text-white/75">
           <BrandIcon platform={platform} size={14} /> {title ?? PLATFORM_LABEL[platform] ?? platform}
         </span>
-        <ChevronDown size={15} className={cn("text-white/30 transition-transform", open && "rotate-180")} />
+        <ChevronDown size={15} className={cn("text-white/50 transition-transform", open && "rotate-180")} />
       </button>
       {open && <div className="px-3 pb-3 pt-1 space-y-3 border-t border-white/[0.05]">{children}</div>}
     </div>
@@ -131,7 +147,8 @@ function ComposeInner() {
   const [accountsLoaded, setAccountsLoaded] = useState(false);
   const [selected, setSelected] = useState<number[]>([]);
   const [mediaUrls, setMediaUrls] = useState<string[]>([]);
-  const [uploading, setUploading] = useState(false);
+  const [upload, setUpload] = useState<{ name: string; n: number; of: number; percent: number } | null>(null);
+  const uploading = !!upload;
   const [dragOver, setDragOver] = useState(false);
   // Restorable editor project handed off by the clip editor (lib/edit-session).
   const [editSessionId, setEditSessionId] = useState<string | null>(null);
@@ -166,7 +183,73 @@ function ComposeInner() {
 
   const [saving, setSaving] = useState<null | "post" | "draft">(null);
   const [error, setError] = useState("");
-  const [results, setResults] = useState<{ draft: boolean; items: Result[] } | null>(null);
+  const [results, setResults] = useState<{ draft: boolean; items: Result[]; repeated?: boolean } | null>(null);
+
+  // ── Autosave ──
+  // Sent with the post, so pressing the button again after a lost connection
+  // can't publish it a second time.
+  const [requestId, setRequestId] = useState(() => newId());
+  const [userId, setUserId] = useState<number | null>(null);
+  const [restored, setRestored] = useState(false);
+  const [otherDraft, setOtherDraft] = useState<Draft | null>(null); // an unfinished post set aside for the video that just arrived
+  const draft: Draft = {
+    requestId, editSessionId, selected, mediaUrls, content, overrides, videoTitle,
+    isShort, ytTags, ytCategory, ytPrivacy, igType, tiktokMode, when, scheduledAt, customTimes,
+  };
+  const draftJson = JSON.stringify(draft);
+  const draftRef = useRef(draft);
+  // Restoring sets a video whose metadata then loads; don't let that reset the Shorts choice.
+  const keepShortFor = useRef<string | null>(null);
+
+  function applyDraft(d: Draft, keepTime = false) {
+    const future = (t: string) => new Date(t).getTime() > new Date().getTime();
+    keepShortFor.current = d.mediaUrls.find(isVideoUrl) ?? null;
+    setRequestId(d.requestId); setSelected(d.selected); setMediaUrls(d.mediaUrls);
+    setEditSessionId(loadEditSession(d.editSessionId) ? d.editSessionId : null);
+    setContent(d.content); setOverrides(d.overrides); setVideoTitle(d.videoTitle); setCaptionTab("all");
+    setIsShort(d.isShort); setYtTags(d.ytTags); setYtCategory(d.ytCategory); setYtPrivacy(d.ytPrivacy);
+    setIgType(d.igType); setTiktokMode(d.tiktokMode); setWhen(d.when);
+    if (!keepTime) setScheduledAt(future(d.scheduledAt) ? d.scheduledAt : nextHour());
+    setCustomTimes(Object.fromEntries(Object.entries(d.customTimes).filter(([, t]) => future(t))));
+  }
+
+  useEffect(() => {
+    let stop = false;
+    fetch("/api/auth/me").then((r) => (r.ok ? r.json() : null)).then((me) => {
+      if (stop || typeof me?.id !== "number") return;
+      const saved = loadComposeDraft<Draft>(me.id);
+      const params = new URLSearchParams(window.location.search);
+      const incoming = params.get("videoUrl");
+      if (saved && hasWork(saved)) {
+        if (incoming ? saved.mediaUrls.includes(incoming) : !hasWork(draftRef.current)) {
+          applyDraft(saved, !!params.get("date"));
+          setRestored(true);
+        } else setOtherDraft(saved);
+      }
+      setUserId(me.id); // autosaving starts here, once the old draft is safely read
+    }).catch(() => {});
+    return () => { stop = true; };
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  useEffect(() => {
+    const d = JSON.parse(draftJson) as Draft;
+    draftRef.current = d;
+    if (userId == null || results) return;
+    const save = () => saveComposeDraft(userId, hasWork(d) ? d : null);
+    const t = setTimeout(save, 300);
+    window.addEventListener("pagehide", save);
+    return () => { clearTimeout(t); window.removeEventListener("pagehide", save); };
+  }, [draftJson, userId, results]);
+
+  // Leaving now would lose the upload, or hide the result of a post going out.
+  const busy = uploading || saving === "post";
+  useEffect(() => {
+    if (!busy) return;
+    const warn = (e: BeforeUnloadEvent) => e.preventDefault();
+    window.addEventListener("beforeunload", warn);
+    return () => window.removeEventListener("beforeunload", warn);
+  }, [busy]);
 
   useEffect(() => {
     safeFetch<Account[]>("/api/accounts", undefined, []).then((data) => {
@@ -204,6 +287,11 @@ function ComposeInner() {
   const selectedPlatforms = [...new Set(selectedAccs.map((a) => a.platform))];
   const has = (p: string) => selectedPlatforms.includes(p);
   const captionFor = (platform: string) => overrides[platform] ?? content;
+  // The caption being edited. A tab can outlive its platform being deselected,
+  // and with one platform left its own caption is the one that gets posted.
+  const only = selectedPlatforms.length === 1 ? selectedPlatforms[0] : null;
+  const activeTab = only ? (overrides[only] !== undefined ? only : "all")
+    : captionTab !== "all" && selectedPlatforms.includes(captionTab) ? captionTab : "all";
 
   // Accounts that go through the batch API (TikTok "direct" opens TikTok's own screen instead).
   const batchAccs = selectedAccs.filter((a) => !(a.platform === "tiktok" && tiktokMode === "direct"));
@@ -229,20 +317,30 @@ function ComposeInner() {
   }
 
   // ── Media ──
-  async function addFile(file: File) {
-    if (file.size > 500 * 1024 * 1024) { setError("File too large (max 500 MB)"); return; }
-    setUploading(true);
+  async function addFiles(list: FileList | null | undefined) {
+    const files = [...(list ?? [])];
+    if (!files.length || uploading) return;
+    const skipped: string[] = [];
+    const good = files.filter((f) => {
+      const why = !/^(image|video)\//.test(f.type) ? "isn't a video or image" : f.size > 500 * 1024 * 1024 ? "is over 500 MB" : "";
+      if (why) skipped.push(`${f.name} ${why}.`);
+      return !why;
+    });
     setError("");
-    try {
-      const url = await uploadToStorage(file, "media");
-      // One video per post; images can stack.
-      setMediaUrls((prev) => isVideoUrl(url) ? [url, ...prev.filter((u) => !isVideoUrl(u))] : [...prev, url]);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "Upload failed");
-    } finally {
-      setUploading(false);
-      if (fileRef.current) fileRef.current.value = "";
+    for (const [i, file] of good.entries()) {
+      const progress = (percent: number) => setUpload({ name: file.name, n: i + 1, of: good.length, percent: Math.round(percent) });
+      progress(0);
+      try {
+        const url = await uploadToStorage(file, "media", file.name, progress);
+        // One video per post; images can stack.
+        setMediaUrls((prev) => isVideoUrl(url) ? [url, ...prev.filter((u) => !isVideoUrl(u))] : [...prev, url]);
+      } catch (err) {
+        skipped.push(`${file.name} didn't upload: ${err instanceof Error ? err.message : "unknown error"}`);
+      }
     }
+    setUpload(null);
+    if (skipped.length) setError(skipped.join(" "));
+    if (fileRef.current) fileRef.current.value = "";
   }
   function removeVideo() {
     setMediaUrls((prev) => prev.filter((u) => !isVideoUrl(u)));
@@ -252,10 +350,10 @@ function ComposeInner() {
 
   // Ask Gemini for hashtags — it sees frames from the video (when present)
   // plus the title, the caption written so far, and the target platforms.
-  const activeCaption = captionTab === "all" ? content : captionFor(captionTab);
+  const activeCaption = activeTab === "all" ? content : captionFor(activeTab);
   function setActiveCaption(v: string | ((prev: string) => string)) {
-    if (captionTab === "all") setContent(v);
-    else setOverrides((o) => ({ ...o, [captionTab]: typeof v === "function" ? v(o[captionTab] ?? content) : v }));
+    if (activeTab === "all") setContent(v);
+    else setOverrides((o) => ({ ...o, [activeTab]: typeof v === "function" ? v(o[activeTab] ?? content) : v }));
   }
   async function suggestHashtags() {
     if (hashtagsLoading) return;
@@ -266,7 +364,7 @@ function ComposeInner() {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           kind: "hashtags", videoUrl, title: videoTitle, postText: activeCaption,
-          platform: captionTab === "all" ? selectedPlatforms.join(", ") : captionTab,
+          platform: activeTab === "all" ? selectedPlatforms.join(", ") : activeTab,
           duration: videoDuration,
         }),
       });
@@ -321,6 +419,7 @@ function ComposeInner() {
 
   // ── Submit ──
   function validate(draft: boolean, now: number): string | null {
+    if (uploading) return "Your file is still uploading.";
     if (selectedAccs.length === 0) return "Pick at least one account to post to.";
     if (!content.trim() && !videoTitle.trim() && Object.values(overrides).every((v) => !v.trim()) && mediaUrls.length === 0) return "Write a caption or add media first.";
     if (isVideoMode && !videoTitle.trim() && !content.trim()) return "Add a title or caption for your video.";
@@ -358,11 +457,13 @@ function ComposeInner() {
     setSaving(draft ? "draft" : "post");
     try {
       let items: Result[] = [];
+      let repeated = false;
       if (batchAccs.length) {
         const res = await fetch("/api/posts/batch", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
+            requestId,
             mediaUrls,
             status: draft ? "draft" : "scheduled",
             items: batchAccs.map((a) => ({
@@ -377,15 +478,17 @@ function ComposeInner() {
           }),
         });
         const d = await res.json().catch(() => ({}));
-        if (!res.ok) throw new Error(d.error ?? "Failed to save");
+        if (!res.ok) throw new Error(d.error ?? NO_ANSWER);
         items = d.results ?? [];
+        repeated = !!d.repeated;
       }
       if (!draft) deleteEditSession(editSessionId);
-      setResults({ draft, items });
+      if (userId != null) saveComposeDraft(userId, null);
+      setResults({ draft: draft || (repeated && items.every((r) => r.status === "draft")), items, repeated });
       // TikTok direct posts: open TikTok's screen for each, one after another.
       if (directTiktok.length) setTiktokQueue(directTiktok.map((a) => a.id));
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Something went wrong");
+      setError(err instanceof TypeError ? NO_ANSWER : err instanceof Error ? err.message : "Something went wrong");
     } finally {
       setSaving(null);
     }
@@ -395,6 +498,9 @@ function ComposeInner() {
     setResults(null); setSelected([]); setContent(""); setOverrides({}); setCaptionTab("all");
     setMediaUrls([]); setVideoTitle(""); setVideoDuration(0); setVideoAspect(null);
     setCustomTimes({}); setScheduledAt(nextHour()); setWhen("schedule"); setError("");
+    setEditSessionId(null); setYtTags(""); setHashtagIdeas([]); setHashtagsError("");
+    setRequestId(newId()); setRestored(false); keepShortFor.current = null;
+    router.replace("/compose"); // drop ?videoUrl, or a refresh would bring the old video back
   }
 
   const total = selectedAccs.length;
@@ -428,7 +534,10 @@ function ComposeInner() {
 
   // ── Blocks ──
   const mediaCard = (
-    <div className="space-y-3">
+    <div className={cn("space-y-3 rounded-2xl", dragOver && "ring-2 ring-violet-500/60 ring-offset-4 ring-offset-black")}
+      onDragOver={(e) => { e.preventDefault(); setDragOver(true); }}
+      onDragLeave={(e) => { if (!e.currentTarget.contains(e.relatedTarget as Node | null)) setDragOver(false); }}
+      onDrop={(e) => { e.preventDefault(); setDragOver(false); void addFiles(e.dataTransfer.files); }}>
       {videoUrl ? (
         <div className="rounded-2xl overflow-hidden border border-white/[0.08] bg-black shadow-2xl shadow-black/40 keep-dark">
           <video
@@ -440,15 +549,12 @@ function ComposeInner() {
               setVideoDuration(v.duration);
               setVideoAspect({ w: v.videoWidth, h: v.videoHeight });
               // Vertical and short → a Short by default.
-              setIsShort(v.videoHeight >= v.videoWidth && v.duration <= 180);
+              if (keepShortFor.current !== videoUrl) setIsShort(v.videoHeight >= v.videoWidth && v.duration <= 180);
             }}
           />
         </div>
       ) : (
         <button type="button" onClick={() => fileRef.current?.click()} disabled={uploading}
-          onDragOver={(e) => { e.preventDefault(); setDragOver(true); }}
-          onDragLeave={() => setDragOver(false)}
-          onDrop={(e) => { e.preventDefault(); setDragOver(false); const f = e.dataTransfer.files?.[0]; if (f) addFile(f); }}
           className={cn(
             "w-full aspect-[4/5] max-h-[420px] rounded-2xl border-2 border-dashed flex flex-col items-center justify-center gap-3 px-6 text-center transition-colors",
             dragOver ? "border-violet-500/60 bg-violet-500/[0.06]" : "border-white/[0.1] hover:border-violet-500/40 hover:bg-white/[0.02]",
@@ -457,8 +563,21 @@ function ComposeInner() {
             {uploading ? <Loader2 size={20} className="animate-spin text-violet-300" /> : <Upload size={20} className="text-violet-300" />}
           </span>
           <span className="text-sm font-semibold text-white/80">{uploading ? "Uploading…" : "Add a video or images"}</span>
-          <span className="text-[11px] text-white/35 leading-relaxed">Drop a file here or click to browse. Vertical 9:16 video works everywhere: Shorts, Reels, TikTok and X.</span>
+          <span className="text-[11px] text-white/50 leading-relaxed">Drop files here or click to browse. Vertical 9:16 video works everywhere: Shorts, Reels, TikTok and X.</span>
         </button>
+      )}
+
+      {upload && (
+        <div role="status" className="rounded-xl border border-violet-500/25 bg-violet-500/[0.07] px-3.5 py-3">
+          <p className="flex items-center gap-2 text-[12px] text-white/75">
+            <Loader2 size={12} className="animate-spin flex-shrink-0" />
+            <span className="truncate flex-1">{upload.of > 1 ? `${upload.n} of ${upload.of} · ` : ""}{upload.name}</span>
+            {upload.percent > 0 && <span className="tabular-nums">{upload.percent}%</span>}
+          </p>
+          {upload.percent > 0 && (
+            <div className="mt-2 h-1 rounded-full bg-white/10 overflow-hidden"><div className="h-full bg-violet-500 transition-[width]" style={{ width: `${upload.percent}%` }} /></div>
+          )}
+        </div>
       )}
 
       {videoUrl && (
@@ -470,7 +589,7 @@ function ComposeInner() {
             placeholder="A title that makes people tap" maxLength={100} className={inputCls} />
           <div className="flex items-center gap-2 mt-2.5 flex-wrap">
             {videoDuration > 0 && (
-              <span className="inline-flex items-center gap-1 text-[11px] text-white/40 font-mono">
+              <span className="inline-flex items-center gap-1 text-[11px] text-white/55 font-mono">
                 <Film size={11} /> {Math.floor(videoDuration / 60)}:{String(Math.floor(videoDuration % 60)).padStart(2, "0")}
               </span>
             )}
@@ -482,7 +601,7 @@ function ComposeInner() {
             {videoDuration > 0 && videoDuration <= 180 && videoAspect && videoAspect.h >= videoAspect.w && (
               <span className="text-[10px] bg-emerald-500/10 text-emerald-300 border border-emerald-500/20 px-1.5 py-0.5 rounded font-medium">Shorts &amp; Reels ready</span>
             )}
-            <span className="text-[10px] text-white/25 ml-auto tabular-nums">{videoTitle.length}/100</span>
+            <span className="text-[10px] text-white/45 ml-auto tabular-nums">{videoTitle.length}/100</span>
           </div>
         </div>
       )}
@@ -514,7 +633,7 @@ function ComposeInner() {
         )}
         {videoUrl && (
           <button type="button" onClick={removeVideo}
-            className="flex-1 flex items-center justify-center gap-1.5 py-2 text-xs text-white/35 hover:text-red-400 hover:bg-red-500/10 rounded-xl border border-dashed border-white/[0.08] hover:border-red-500/20 transition-colors">
+            className="flex-1 flex items-center justify-center gap-1.5 py-2 text-xs text-white/50 hover:text-red-400 hover:bg-red-500/10 rounded-xl border border-dashed border-white/[0.08] hover:border-red-500/20 transition-colors">
             <X size={12} /> Remove video
           </button>
         )}
@@ -564,9 +683,9 @@ function ComposeInner() {
           {tabs.map((t) => {
             const custom = t !== "all" && overrides[t] !== undefined;
             return (
-              <button key={t} type="button" role="tab" aria-selected={captionTab === t}
+              <button key={t} type="button" role="tab" aria-selected={activeTab === t}
                 onClick={() => { setCaptionTab(t); setHashtagIdeas([]); }}
-                className={cn(chip(captionTab === t), "flex items-center gap-1.5 px-2.5 py-1.5")}>
+                className={cn(chip(activeTab === t), "flex items-center gap-1.5 px-2.5 py-1.5")}>
                 {t === "all" ? "All platforms" : <><BrandIcon platform={t} size={11} /> {PLATFORM_LABEL[t]}</>}
                 {custom && <span className="w-1.5 h-1.5 rounded-full bg-violet-400" title="Custom caption" />}
               </button>
@@ -579,36 +698,36 @@ function ComposeInner() {
           ref={captionRef}
           value={activeCaption}
           onChange={(e) => setActiveCaption(e.target.value)}
-          placeholder={captionTab !== "all"
-            ? `Caption just for ${PLATFORM_LABEL[captionTab]}…`
+          placeholder={activeTab !== "all"
+            ? `Caption just for ${PLATFORM_LABEL[activeTab]}…`
             : isVideoMode ? "Describe your video, add hashtags…" : "What do you want to share?"}
           rows={isVideoMode ? 5 : 7}
           maxLength={5000}
           aria-label="Caption"
-          className="w-full text-white/80 text-sm resize-none outline-none placeholder:text-white/20 bg-transparent px-3.5 pt-3"
+          className="w-full text-white/80 text-sm resize-none outline-none placeholder:text-white/40 bg-transparent px-3.5 pt-3"
         />
         <div className="flex items-center gap-1 px-2 pb-2">
           <button type="button" onClick={suggestHashtags} disabled={hashtagsLoading}
             title="Let AI suggest hashtags from the video, title, and caption"
-            className="flex items-center gap-1.5 text-[11px] font-medium text-white/40 hover:text-violet-300 px-2 py-1 rounded-md hover:bg-violet-500/10 disabled:opacity-50 transition-colors">
+            className="flex items-center gap-1.5 text-[11px] font-medium text-white/55 hover:text-violet-300 px-2 py-1 rounded-md hover:bg-violet-500/10 disabled:opacity-50 transition-colors">
             {hashtagsLoading ? <Loader2 size={12} className="animate-spin" /> : <Sparkles size={12} />}
             {hashtagsLoading ? "Thinking…" : "AI hashtags"}
           </button>
           <EmojiPicker onSelect={(emoji) => insertEmoji(captionRef.current, activeCaption, emoji, (v) => setActiveCaption(v))} />
-          {captionTab !== "all" && overrides[captionTab] !== undefined && (
-            <button type="button" onClick={() => setOverrides((o) => { const n = { ...o }; delete n[captionTab]; return n; })}
-              className="flex items-center gap-1 text-[11px] text-white/35 hover:text-white/70 px-2 py-1 rounded-md hover:bg-white/[0.04]">
+          {activeTab !== "all" && overrides[activeTab] !== undefined && (
+            <button type="button" onClick={() => setOverrides((o) => { const n = { ...o }; delete n[activeTab]; return n; })}
+              className="flex items-center gap-1 text-[11px] text-white/50 hover:text-white/70 px-2 py-1 rounded-md hover:bg-white/[0.04]">
               <RotateCcw size={11} /> Use main caption
             </button>
           )}
           <div className="ml-auto flex items-center gap-1.5">
-            {(captionTab === "all" ? selectedPlatforms : [captionTab]).map((p) => {
+            {(activeTab === "all" ? selectedPlatforms : [activeTab]).map((p) => {
               const len = captionFor(p).length;
               const limit = CAPTION_LIMIT[p] ?? 5000;
               return (
                 <span key={p} title={`${PLATFORM_LABEL[p]}: ${len} / ${limit}`}
                   className={cn("inline-flex items-center gap-1 text-[10px] font-mono px-1.5 py-0.5 rounded",
-                    len > limit ? "bg-red-500/15 text-red-300" : len > limit * 0.9 ? "bg-amber-500/10 text-amber-300" : "bg-white/[0.05] text-white/35")}>
+                    len > limit ? "bg-red-500/15 text-red-300" : len > limit * 0.9 ? "bg-amber-500/10 text-amber-300" : "bg-white/[0.05] text-white/50")}>
                   <BrandIcon platform={p} size={9} fill="currentColor" /> {limit - len}
                 </span>
               );
@@ -626,11 +745,11 @@ function ComposeInner() {
             </button>
           ))}
           <button type="button" onClick={() => appendHashtags(hashtagIdeas)}
-            className="px-2 py-1 text-[11px] text-white/35 hover:text-violet-300 font-medium transition-colors flex items-center gap-1">
+            className="px-2 py-1 text-[11px] text-white/50 hover:text-violet-300 font-medium transition-colors flex items-center gap-1">
             <Hash size={10} /> Add all
           </button>
           <button type="button" aria-label="Dismiss suggestions" onClick={() => setHashtagIdeas([])}
-            className="px-1.5 py-1 text-[11px] text-white/25 hover:text-white/50 transition-colors"><X size={11} /></button>
+            className="px-1.5 py-1 text-[11px] text-white/45 hover:text-white/50 transition-colors"><X size={11} /></button>
         </div>
       )}
     </Section>
@@ -649,7 +768,7 @@ function ComposeInner() {
             </div>
           )}
           <div>
-            <Label>Tags <span className="text-white/25 font-normal">· comma-separated</span></Label>
+            <Label>Tags <span className="text-white/45 font-normal">· comma-separated</span></Label>
             <input type="text" value={ytTags} onChange={(e) => setYtTags(e.target.value)} placeholder="gaming, highlights, clip" className={inputCls} />
           </div>
           <div className="grid grid-cols-2 gap-3">
@@ -696,7 +815,7 @@ function ComposeInner() {
             ))}
           </div>
           {igType === "post" && videoUrl && (
-            <p className="text-[11px] text-white/35">Instagram publishes videos as Reels, so this video still goes out as a Reel.</p>
+            <p className="text-[11px] text-white/50">Instagram publishes videos as Reels, so this video still goes out as a Reel.</p>
           )}
         </PlatformPanel>
       )}
@@ -714,7 +833,7 @@ function ComposeInner() {
               </button>
             ))}
           </div>
-          <p className="text-[11px] text-white/35 leading-relaxed">
+          <p className="text-[11px] text-white/50 leading-relaxed">
             {tiktokMode === "inbox"
               ? "At the scheduled time the video lands in your TikTok inbox. TikTok sends a notification; open it to add sounds and publish."
               : "TikTok requires its own screen (privacy, comments, disclosure) for direct posts, so it opens after the other platforms go out. Direct posts can't be scheduled."}
@@ -735,8 +854,8 @@ function ComposeInner() {
           <button key={v} type="button" role="radio" aria-checked={when === v} onClick={() => setWhen(v)}
             className={cn("rounded-xl border p-2.5 text-left transition-colors",
               when === v ? "border-violet-500/50 bg-violet-600/10" : "border-white/[0.07] hover:border-white/[0.15]")}>
-            <span className="flex items-center gap-1.5 text-[13px] font-semibold text-white/85"><Icon size={13} className={when === v ? "text-violet-300" : "text-white/35"} /> {l}</span>
-            <span className="block text-[10.5px] text-white/35 mt-0.5">{sub}</span>
+            <span className="flex items-center gap-1.5 text-[13px] font-semibold text-white/85"><Icon size={13} className={when === v ? "text-violet-300" : "text-white/50"} /> {l}</span>
+            <span className="block text-[10.5px] text-white/50 mt-0.5">{sub}</span>
           </button>
         ))}
       </div>
@@ -755,17 +874,17 @@ function ComposeInner() {
 
       {when === "custom" && (
         batchAccs.length === 0 ? (
-          <p className="text-[12px] text-white/35">Pick accounts above to set their times.</p>
+          <p className="text-[12px] text-white/50">Pick accounts above to set their times.</p>
         ) : (
           <div className="space-y-2">
             <div className="flex flex-wrap items-center gap-1.5">
-              <span className="text-[11px] text-white/40 mr-1">Space them out from {friendlyTime(scheduledAt)} by</span>
+              <span className="text-[11px] text-white/55 mr-1">Space them out from {friendlyTime(scheduledAt)} by</span>
               {STAGGERS.map((m) => (
                 <button key={m} type="button" onClick={() => staggerFrom(m)} className={cn(chip(false), "px-2.5 py-1")}>
                   {m < 60 ? `${m} min` : `${m / 60} h`}
                 </button>
               ))}
-              <button type="button" onClick={() => setCustomTimes({})} className="text-[11px] text-white/35 hover:text-white/70 px-1.5">Reset</button>
+              <button type="button" onClick={() => setCustomTimes({})} className="text-[11px] text-white/50 hover:text-white/70 px-1.5">Reset</button>
             </div>
             <div className="rounded-xl border border-white/[0.07] divide-y divide-white/[0.05]">
               {batchAccs.map((a) => (
@@ -783,7 +902,7 @@ function ComposeInner() {
       )}
 
       {when === "now" && (
-        <p className="text-[11px] text-white/35">Uploads start as soon as you press Post. Videos can take a minute per platform — keep this tab open.</p>
+        <p className="text-[11px] text-white/50">Uploads start as soon as you press Post. Videos can take a minute per platform — keep this tab open.</p>
       )}
     </Section>
   );
@@ -793,7 +912,7 @@ function ComposeInner() {
     <div className="lg:sticky lg:bottom-4 rounded-2xl border border-white/[0.09] bg-d0c/95 backdrop-blur p-4 shadow-2xl shadow-black/40 space-y-3">
       {total > 0 && (
         <div>
-          <p className="text-[10px] uppercase tracking-wider font-semibold text-white/35 mb-2 flex items-center gap-1.5"><Clock size={11} /> Going out</p>
+          <p className="text-[10px] uppercase tracking-wider font-semibold text-white/50 mb-2 flex items-center gap-1.5"><Clock size={11} /> Going out</p>
           <ol className="flex flex-wrap gap-1.5">
             {plan.map(({ a, at }) => (
               <li key={a.id} className="inline-flex items-center gap-1.5 rounded-full border border-white/[0.08] bg-white/[0.03] pl-1.5 pr-2.5 py-1">
@@ -816,18 +935,18 @@ function ComposeInner() {
         </div>
       )}
       <div className="flex flex-col-reverse sm:flex-row gap-2">
-        <button type="button" onClick={() => submit(true)} disabled={!!saving || total === 0}
+        <button type="button" onClick={() => submit(true)} disabled={busy || !!saving || total === 0}
           className="flex items-center justify-center gap-2 px-4 py-2.5 bg-white/[0.05] border border-white/[0.08] text-white/65 rounded-xl text-sm font-medium hover:bg-white/[0.08] disabled:opacity-40 transition-colors">
           {saving === "draft" ? <Loader2 size={14} className="animate-spin" /> : <Save size={14} />} Save draft
         </button>
-        <button type="button" onClick={() => submit(false)} disabled={!!saving || total === 0}
+        <button type="button" onClick={() => submit(false)} disabled={busy || !!saving || total === 0}
           className="flex-1 flex items-center justify-center gap-2 px-5 py-2.5 bg-violet-600 hover:bg-violet-500 text-white rounded-xl text-sm font-semibold disabled:opacity-40 transition-colors shadow-[0_0_20px_rgba(51,92,186,0.25)] disabled:shadow-none">
           {saving === "post" ? <Loader2 size={14} className="animate-spin" /> : when === "now" ? <Zap size={14} /> : <Send size={14} />}
-          {total === 0 ? "Pick an account to post" : primaryLabel}
+          {uploading ? "Waiting for the upload…" : total === 0 ? "Pick an account to post" : primaryLabel}
         </button>
       </div>
       {saving === "post" && when === "now" && (
-        <p className="text-[11px] text-white/35">Uploading to {batchAccs.length} platform{batchAccs.length === 1 ? "" : "s"} — videos can take a minute. Keep this tab open.</p>
+        <p className="text-[11px] text-white/50">Uploading to {batchAccs.length} platform{batchAccs.length === 1 ? "" : "s"} — videos can take a minute. Keep this tab open.</p>
       )}
     </div>
   );
@@ -849,8 +968,27 @@ function ComposeInner() {
             </button>
           )}
         />
-        <input ref={fileRef} type="file" accept="image/*,video/*" className="hidden"
-          onChange={(e) => { const f = e.target.files?.[0]; if (f) addFile(f); }} />
+        <input ref={fileRef} type="file" accept="image/*,video/*" multiple className="hidden"
+          onChange={(e) => void addFiles(e.target.files)} />
+
+        {(restored || otherDraft) && (
+          <div role="status" className="mb-5 flex flex-wrap items-center gap-x-4 gap-y-2 rounded-xl border border-white/[0.09] bg-white/[0.03] px-4 py-3 text-[13px] text-white/75">
+            <span className="flex-1 min-w-[200px]">
+              {otherDraft ? `You have another unfinished post${otherDraft.videoTitle ? `: “${otherDraft.videoTitle}”` : ""}.` : "We kept your unfinished post."}
+            </span>
+            {otherDraft ? (
+              <>
+                <button type="button" onClick={() => { applyDraft(otherDraft); setOtherDraft(null); setRestored(true); }} className="font-semibold text-violet-300 hover:text-violet-200">Open it instead</button>
+                <button type="button" onClick={() => setOtherDraft(null)} className="text-white/55 hover:text-white">Dismiss</button>
+              </>
+            ) : (
+              <>
+                <button type="button" onClick={reset} disabled={busy} className="font-semibold text-violet-300 hover:text-violet-200 disabled:opacity-40">Start fresh</button>
+                <button type="button" aria-label="Dismiss" onClick={() => setRestored(false)} className="text-white/55 hover:text-white"><X size={14} /></button>
+              </>
+            )}
+          </div>
+        )}
 
         <div className="grid lg:grid-cols-[300px_minmax(0,1fr)] xl:grid-cols-[340px_minmax(0,1fr)] gap-6 items-start">
           <aside className="lg:sticky lg:top-6">{mediaCard}</aside>
@@ -870,7 +1008,7 @@ function ComposeInner() {
 // ─── Results ────────────────────────────────────────────────────────────────
 
 function ResultsView({ results, accounts, directTiktok, onAnother }: {
-  results: { draft: boolean; items: Result[] }; accounts: Account[]; directTiktok: Account[]; onAnother: () => void;
+  results: { draft: boolean; items: Result[]; repeated?: boolean }; accounts: Account[]; directTiktok: Account[]; onAnother: () => void;
 }) {
   const failed = results.items.filter((r) => r.status === "failed");
   const ok = results.items.length - failed.length;
@@ -879,6 +1017,7 @@ function ResultsView({ results, accounts, directTiktok, onAnother }: {
     r.status === "published" ? (r.platform === "tiktok" ? "Sent to TikTok drafts" : "Posted")
       : r.status === "draft" ? "Saved as draft"
         : r.status === "failed" ? "Failed"
+          : r.status === "publishing" ? "Still uploading"
           : `Scheduled · ${friendlyTime(r.scheduledAt)}`;
   return (
     <div className="rounded-3xl border border-white/[0.08] bg-d0f p-6 sm:p-8">
@@ -890,11 +1029,12 @@ function ResultsView({ results, accounts, directTiktok, onAnother }: {
         <div>
           <h1 className="text-xl font-bold tracking-tight">
             {allGood
-              ? results.draft ? "Drafts saved" : results.items.some((r) => r.status === "scheduled") ? "You're all scheduled" : "Posted!"
+              ? results.draft ? "Drafts saved" : results.items.some((r) => r.status === "publishing") ? "Still posting" : results.items.some((r) => r.status === "scheduled") ? "You're all scheduled" : "Posted!"
               : `${ok} of ${results.items.length} went through`}
           </h1>
-          <p className="text-[13px] text-white/40">
-            {allGood ? "Track everything from the dashboard and calendar." : "Failed posts are kept on the dashboard so you can fix and retry them."}
+          <p className="text-[13px] text-white/55">
+            {results.repeated ? "This had already gone through the first time, so nothing was sent twice."
+              : allGood ? "Track everything from the dashboard and calendar." : "Failed posts are kept in your calendar. Open one there to fix it and try again."}
           </p>
         </div>
       </div>
