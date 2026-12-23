@@ -276,6 +276,11 @@ export const autoPilots = sqliteTable("auto_pilots", {
   lastVodId: text("last_vod_id"),                  // last source VOD processed (dedupe)
   nextRunAt: text("next_run_at"),                  // ISO; engine picks up when due
   lastError: text("last_error"),
+  lastVodAt: text("last_vod_at"),                  // when that VOD started: older streams count as handled
+  lastResult: text("last_result"),                 // what the last run did, in words (for the UI)
+  failCount: integer("fail_count").default(0),     // failures in a row (drives early retries)
+  pendingClips: integer("pending_clips").default(0), // top clips a timed-out run still owes
+  runningSince: text("running_since"),             // set while a run is going (one at a time)
   // ── Live mode: clip the creator's stream WHILE it's live, in windows of
   // the in-progress VOD. State is per broadcast and resets on a new one. ──
   liveMode: integer("live_mode", { mode: "boolean" }).default(false),

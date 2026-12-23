@@ -23,7 +23,7 @@ import {
 import { useStyles, CopyStyleModal, StyleThumb, type StyleOption } from "@/app/clips/StyleStudio";
 import { fontCss, textStyleCss } from "@/app/clips/editor-ui";
 import { SplitStage, SplitControls } from "@/app/clips/SplitScreen";
-import { cn } from "@/lib/utils";
+import { cn, parseJsonResponse } from "@/lib/utils";
 import AccountTile from "@/components/AccountTile";
 import { BrandIcon } from "@/components/BrandIcon";
 import {
@@ -421,12 +421,15 @@ export default function ScheduleBuilder({ videoAccounts, campaigns, maxClipsPerR
   });
   function fail(step: number, msg: string) { setOpenStep(step); setError(msg); }
 
+  // What's saved: earliest first, each time once.
+  const times = [...new Set(postTimes)].filter(Boolean).sort();
   function setTime(i: number, v: string) { setPostTimes((p) => p.map((t, idx) => (idx === i ? v : t))); }
 
   async function submit() {
     setError("");
     if (!channel.trim()) return fail(1, `Enter the ${siteName} channel to watch.`);
     if (!liveMode && cadence !== "daily" && days.length === 0) return fail(2, "Pick at least one day.");
+    if (!liveMode && postTimes.some((t) => !t)) return fail(2, "Fill in or remove the empty post time.");
     if (liveTargets.length === 0) return fail(5, "Pick at least one account to post clips to.");
     if (autoPost && !ack) return fail(5, "Please confirm the auto-post notice.");
     setSaving(true);
@@ -450,18 +453,23 @@ export default function ScheduleBuilder({ videoAccounts, campaigns, maxClipsPerR
     if (campaignId) template.campaignId = campaignId;
     const payload = {
       platform: site, channel: channel.trim(), targets: liveTargets, targetAccountId: liveTargets[0].accountId,
-      cadence, days, postTimes, clipsPerRun, autoPost, minConfidence: autoPost ? minConfidence : 0, template, liveMode,
+      cadence, days, postTimes: times, clipsPerRun, autoPost, minConfidence: autoPost ? minConfidence : 0, template, liveMode,
       source: mode === "top_clips" ? "top_clips" : "vods", clipWindow,
       // Post times are the user's local clock; the server converts from this zone.
       timezone: Intl.DateTimeFormat().resolvedOptions().timeZone,
     };
-    const res = await fetch(isEdit ? `/api/auto-pilot/${editPilot!.id}` : "/api/auto-pilot", {
-      method: isEdit ? "PATCH" : "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload),
-    });
-    const data = await res.json().catch(() => ({}));
-    setSaving(false);
-    if (!res.ok) { setError(data.error || "Could not save this Auto-Pilot."); return; }
-    onSaved();
+    try {
+      const res = await fetch(isEdit ? `/api/auto-pilot/${editPilot!.id}` : "/api/auto-pilot", {
+        method: isEdit ? "PATCH" : "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload),
+      });
+      const data = await parseJsonResponse(res);
+      if (!res.ok) { setError(data.error || "Could not save this Auto-Pilot."); return; }
+      onSaved();
+    } catch {
+      setError("Couldn't reach Vybe, so nothing was saved. Check your connection and try again.");
+    } finally {
+      setSaving(false);
+    }
   }
 
   const dot = <span className="text-white/20 mx-1" aria-hidden>·</span>;
@@ -635,13 +643,18 @@ export default function ScheduleBuilder({ videoAccounts, campaigns, maxClipsPerR
                   </div>
                 ))}
                 {postTimes.length < 6 && (
-                  <button type="button" onClick={() => setPostTimes((p) => [...p, "21:00"])}
+                  <button type="button" onClick={() => setPostTimes((p) => [...p, ["21:00", "12:00", "18:00", "15:00", "09:00", "20:00"].find((t) => !p.includes(t)) ?? "21:00"])}
                     className="flex items-center gap-1 px-3 rounded-lg border border-dashed border-white/[0.12] text-white/45 hover:text-white/80 text-xs">
                     <Plus size={13} /> Add time
                   </button>
                 )}
               </div>
-              <p className="mt-1.5 text-[11px] text-white/25">Times are in your local timezone. Several clips from one stream go out at the next free slots.</p>
+              <p className="mt-1.5 text-[11px] text-white/25">Times are in your local timezone. Vybe looks for new streams about 2 hours before the first one, and again every hour if they&apos;re still live.</p>
+              {times.length > 0 && clipsPerRun > times.length && (
+                <p className="mt-1.5 text-[11px] text-white/45">
+                  {clipsPerRun} clips but {times.length === 1 ? "only one time" : `${times.length} times`} a day: they&apos;re spread over the next {Math.ceil(clipsPerRun / times.length)} days. Add times to post them sooner.
+                </p>
+              )}
             </div>
             </>)}
           </Step>

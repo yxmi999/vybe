@@ -11,6 +11,7 @@
     "scheduler": "node scheduler-daemon.mjs",
     "test:detection": "tsx scripts/test-detection.ts",
     "bench:detection": "tsx --env-file=.env.local scripts/bench-detection.ts",
+    "test:auto-pilot": "tsx scripts/test-auto-pilot.ts",
     "test:render": "tsx scripts/test-render.ts",
     "test:affiliate": "tsx scripts/test-affiliate.ts",
     "test:crypto": "tsx scripts/test-crypto.ts",

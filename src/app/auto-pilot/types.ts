@@ -8,6 +8,9 @@ export type Pilot = {
   template: string | null; stats?: PilotStats; targets?: string | null;
   source?: string | null; clipWindow?: number | null;
   liveMode?: boolean | null; liveState?: string | null; liveClips?: number | null; liveVodId?: string | null;
+  lastResult?: string | null; running?: boolean;
+  /** Usernames of target accounts that are no longer connected. */
+  disconnected?: string[];
 };
 export type Account = { id: number; platform: string; username: string; isActive?: boolean | null };
 export type CampaignOption = { id: number; name: string; cpm: number; currency: string; isDefault: boolean | null };

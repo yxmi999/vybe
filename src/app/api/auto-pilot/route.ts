@@ -1,13 +1,14 @@
 import { NextRequest, NextResponse } from "next/server";
 import { getServerSession } from "@/lib/auth";
 import { db } from "@/lib/db";
-import { autoPilots } from "@/lib/schema";
-import { eq, desc } from "drizzle-orm";
+import { autoPilots, accounts } from "@/lib/schema";
+import { parseTargets } from "@/lib/post-targets";
+import { and, eq, desc } from "drizzle-orm";
 import {
   getUserPlan, limitsFor, checkAutoPilotCreate, cappedClipsPerRun,
   autoClipsUsedThisMonth, autoPilotUpgradeMessage, autoPilotLimitMessage,
 } from "@/lib/plan";
-import { initialNextRun, cleanPilotTemplate, pilotStats, resolvePilotTargets } from "@/lib/auto-pilot";
+import { initialNextRun, cleanPilotTemplate, pilotStats, resolvePilotTargets, ensureAutoPilotColumns, isRunning } from "@/lib/auto-pilot";
 import { safeTimeZone } from "@/lib/timezone";
 
 const CADENCES = ["daily", "weekly", "specific_days"];
@@ -25,12 +26,16 @@ export async function GET() {
   const session = await getServerSession();
   if (!session) return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
 
+  await ensureAutoPilotColumns();
   const plan = await getUserPlan(session.userId);
   const lim = limitsFor(plan);
-  const [pilots, used, stats] = await Promise.all([
+  const [pilots, used, stats, offline] = await Promise.all([
     db.select().from(autoPilots).where(eq(autoPilots.userId, session.userId)).orderBy(desc(autoPilots.createdAt)),
     autoClipsUsedThisMonth(session.userId),
     pilotStats(session.userId),
+    // /api/accounts leaves these out, so the page couldn't say why a pilot skips one.
+    db.select({ id: accounts.id, username: accounts.username }).from(accounts)
+      .where(and(eq(accounts.userId, session.userId), eq(accounts.isActive, false))),
   ]);
 
   return NextResponse.json({
@@ -42,7 +47,9 @@ export async function GET() {
       maxClipsPerRun: lim.maxClipsPerRun,
     },
     used,
-    pilots: pilots.map((p) => ({ ...p, stats: stats[p.id] ?? { review: 0, scheduled: 0, posted: 0, failed: 0 } })),
+    pilots: pilots.map((p) => ({ ...p, running: isRunning(p),
+      disconnected: offline.filter((a) => parseTargets(p.targets, p.targetAccountId).some((t) => t.accountId === a.id)).map((a) => a.username),
+      stats: stats[p.id] ?? { review: 0, scheduled: 0, posted: 0, failed: 0 } })),
   });
 }
 
@@ -50,6 +57,7 @@ export async function POST(req: NextRequest) {
   const session = await getServerSession();
   if (!session) return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
 
+  await ensureAutoPilotColumns();
   // Plan gate (fails closed) — block free, and enforce the schedule cap.
   const create = await checkAutoPilotCreate(session.userId);
   if (!create.enabled) return NextResponse.json({ error: autoPilotUpgradeMessage() }, { status: 403 });
