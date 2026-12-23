@@ -20,6 +20,7 @@ const PUBLIC_PREFIXES = [
   "/_next",
   "/favicon",
   "/uploads",
+  "/landing/", // hero footage on the public landing page
   "/privacy",
   "/terms",
   "/refunds",
@@ -144,5 +145,5 @@ async function route(req: NextRequest): Promise<NextResponse> {
 export const config = {
   // Static files never need the auth check — skipping them here avoids a
   // proxy invocation (billed) for every font, logo and icon request.
-  matcher: ["/((?!_next/static|_next/image|favicon.ico|uploads/|.*\\.(?:png|jpe?g|svg|gif|webp|ico|avif|woff2?|ttf|otf)$).*)"],
+  matcher: ["/((?!_next/static|_next/image|favicon.ico|uploads/|landing/|.*\\.(?:png|jpe?g|svg|gif|webp|ico|avif|woff2?|ttf|otf)$).*)"],
 };

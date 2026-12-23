@@ -211,8 +211,12 @@ body::after {
 }
 .hero-pop { display: inline-block; animation: hero-pop 0.32s cubic-bezier(0.2, 1.2, 0.4, 1) both; }
 
+/* Hero stream chat: messages slide in. */
+@keyframes hero-chat { from { opacity: 0; transform: translateY(8px); } }
+.hero-chat { animation: hero-chat 0.25s ease-out; }
+
 @media (prefers-reduced-motion: reduce) {
-  .hero-pop { animation: none; }
+  .hero-pop, .hero-chat { animation: none; }
   .hero-blur-in { animation: none; opacity: 1; }
   .hero-shimmer, .aurora-a, .aurora-b, .hero-float { animation: none; }
 }
