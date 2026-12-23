@@ -3,9 +3,9 @@ import { db } from "@/lib/db";
 import { autoResponses, accounts } from "@/lib/schema";
 import { eq, and } from "drizzle-orm";
 import { getServerSession } from "@/lib/auth";
-import { AUTO_REPLY_PLATFORMS, MAX_TEMPLATE_LENGTH, parseKeywords, splitVariants, joinVariants } from "@/lib/auto-reply";
+import { AUTO_REPLY_PLATFORMS, MAX_TEMPLATE_LENGTH, parseDbTime, parseKeywords, splitVariants, joinVariants, CHECK_OVERLAP_MS } from "@/lib/auto-reply";
 
-type RuleInput = { triggerKeyword?: unknown; responseTemplate?: unknown; respondToComments?: unknown; isActive?: unknown };
+type RuleInput = { triggerKeyword?: unknown; responseTemplate?: unknown; isActive?: unknown };
 
 /** Validate the editable fields. Only these can ever be written by a client. */
 function parseRule(b: RuleInput, partial: boolean):
@@ -20,11 +20,15 @@ function parseRule(b: RuleInput, partial: boolean):
   }
   if (b.triggerKeyword !== undefined) {
     const kws = parseKeywords(typeof b.triggerKeyword === "string" ? b.triggerKeyword : "");
-    if (kws.length > 20) return { ok: false, error: "Up to 20 keywords per rule." };
+    if (kws.length > 40) return { ok: false, error: "Up to 40 words per rule." };
+    if (kws.some((k) => k.length > 60)) return { ok: false, error: "Keep each word or phrase under 60 characters." };
     out.triggerKeyword = kws.length ? kws.join(", ") : null;
   }
-  if (b.respondToComments !== undefined) out.respondToComments = b.respondToComments === true;
-  if (b.isActive !== undefined) out.isActive = b.isActive === true;
+  if (b.isActive !== undefined) {
+    out.isActive = b.isActive === true;
+    // An older, second switch that also has to be on. The app only shows one.
+    if (out.isActive) out.respondToComments = true;
+  }
   return { ok: true, value: out };
 }
 
@@ -53,6 +57,9 @@ export async function GET() {
   return NextResponse.json(
     rows.map(({ ar, account }) => ({
       ...ar,
+      isActive: !!ar.isActive && !!ar.respondToComments,
+      // The stored time trails the real check a little (see CHECK_OVERLAP_MS).
+      lastCheckedAt: ar.lastCheckedAt && new Date(Math.min(Date.now(), parseDbTime(ar.lastCheckedAt) + CHECK_OVERLAP_MS)).toISOString(),
       account: { username: account.username, platform: account.platform, isActive: account.isActive },
     }))
   );
@@ -84,7 +91,7 @@ export async function POST(req: NextRequest) {
       accountId,
       triggerKeyword: parsed.value.triggerKeyword ?? null,
       responseTemplate: parsed.value.responseTemplate!,
-      respondToComments: parsed.value.respondToComments ?? true,
+      respondToComments: true,
       // Start the cursor now: only comments posted after the rule exists get a reply.
       lastCheckedAt: new Date().toISOString(),
     })
@@ -118,7 +125,7 @@ export async function PATCH(req: NextRequest) {
 
   const updates: Partial<typeof autoResponses.$inferInsert> = { ...parsed.value };
   // Resuming a paused rule shouldn't answer the backlog that piled up meanwhile.
-  if (parsed.value.isActive === true && !rule.isActive) {
+  if (parsed.value.isActive === true && !(rule.isActive && rule.respondToComments)) {
     updates.lastCheckedAt = new Date().toISOString();
     updates.lastError = null;
   }

@@ -156,10 +156,14 @@ export async function readPaddleTransaction(data: Record<string, unknown>): Prom
 } | null> {
   const id = typeof data.id === "string" ? data.id : null;
   if (!id) return null;
-  const totals = ((data.details as Record<string, unknown> | undefined)?.totals ?? {}) as Record<string, unknown>;
+  const details = (data.details ?? {}) as Record<string, Record<string, unknown> | null | undefined>;
+  // Charged in another currency: use Paddle's own conversion to our (USD)
+  // payout currency, since commissions are only credited in USD.
+  const converted = data.currency_code !== "USD" && details.payout_totals?.currency_code === "USD" ? details.payout_totals : null;
+  const totals = converted ?? details.totals ?? {};
   const subtotal = Number(totals.subtotal ?? 0) || 0;
   const discount = Number(totals.discount ?? 0) || 0;
-  const currency = typeof data.currency_code === "string" ? data.currency_code : "USD";
+  const currency = converted ? "USD" : typeof data.currency_code === "string" ? data.currency_code : "USD";
 
   let userId: number | null = null;
   const custom = data.custom_data as { user_id?: unknown } | null | undefined;

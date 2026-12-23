@@ -66,8 +66,8 @@ export default function AdminPayoutsPage() {
 
   function settle(p: Payout, action: "paid" | "rejected") {
     const high = p.risk?.flags.some((f) => f.level === "high");
-    const prompt = action === "rejected" ? "Reason for rejecting:"
-      : high ? "High-risk flags — explain why it's OK to pay (required), plus the payment reference:"
+    const prompt = action === "rejected" ? "Reason for rejecting (the affiliate sees this):"
+      : high ? "High-risk flags — explain why it's OK to pay (required, private), plus the payment reference:"
       : "Reference (e.g. PayPal transaction id), optional:";
     const note = window.prompt(prompt) ?? undefined;
     if (note === undefined && (action === "rejected" || high)) return;

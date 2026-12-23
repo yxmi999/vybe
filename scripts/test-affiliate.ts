@@ -145,6 +145,41 @@ async function main() {
   const prof = await safety.getPayoutProfile(A);
   check("name change after verification resets ID status", prof.idStatus === "none", prof);
 
+  // ── Refund while the commission is still on hold ──
+  const D = await mkUser("dora@example.com");
+  const dRef = await mkUser("eve@her-own-site.com");
+  await aff.attachReferral(dRef, await aff.getOrCreateReferralCode(D));
+  const bal = async () => (await aff.getAffiliateSummary(D)).balance;
+  await aff.recordPayment({ userId: dRef, provider: "paddle", externalId: "h1", amountCents: 10_000 });
+  let b = await bal();
+  check("commission starts on hold, with a date", b.pendingCents === 3000 && b.availableCents === 0 && !!b.nextClearsAt, b);
+  await aff.reversePayment("paddle", "h1", "chargeback");
+  b = await bal();
+  check("refund on hold cancels it without a negative balance", b.pendingCents === 0 && b.availableCents === 0 && b.nextClearsAt === null, b);
+  await aff.reinstatePayment("paddle", "h1");
+  b = await bal();
+  check("a won dispute goes back on hold, not straight to available", b.pendingCents === 3000 && b.availableCents === 0, b);
+  let sum = await aff.getAffiliateSummary(D);
+  check("dates are UTC and personal domains are hidden", /Z$/.test(sum.commissions[0].createdAt) && !sum.referrals[0].who.includes("her-own-site"), sum.referrals);
+  sum = await aff.getAffiliateSummary(A);
+  check("review notes never reach the affiliate", sum.payouts[0].status === "paid" && sum.payouts[0].note === null, sum.payouts);
+
+  const { readPaddleTransaction } = await import("../src/lib/paddle");
+  const eur = await readPaddleTransaction({ id: "t", currency_code: "EUR", custom_data: { user_id: dRef }, details: { totals: { subtotal: "2300" }, payout_totals: { subtotal: "2500", discount: "0", currency_code: "USD" } } });
+  check("a payment in euros counts in dollars", eur?.currency === "USD" && eur.amountCents === 2500, eur);
+
+  // ── Account deletion ──
+  const { deleteUserAccount, exportUserData } = await import("../src/lib/account");
+  const exp = JSON.stringify((await exportUserData(A))?.affiliate);
+  check("export has payouts, not review notes", exp.includes("payouts") && exp.includes("3000") && !exp.includes("partner"), exp);
+  const count = async (t: string, col: string, id: number) => Number((await client.execute({ sql: `SELECT COUNT(*) AS n FROM ${t} WHERE ${col} = ?`, args: [id] })).rows[0].n);
+  await safety.savePayoutProfile(D, { legalName: "Dora Doe", country: "FR", address: "1 Rue Exemple, Paris", acceptTerms: true });
+  await safety.recordSignals(D, req({ ip: "5.5.5.5" }), "login");
+  await deleteUserAccount(D);
+  check("deleting erases profile, signals and unpaid commissions", !(await count("affiliate_profiles", "user_id", D)) && !(await count("user_signals", "user_id", D)) && !(await count("referral_commissions", "referrer_id", D)) && !(await count("users", "referred_by", D)));
+  await deleteUserAccount(A);
+  check("but keeps the record of a paid payout", await count("affiliate_payouts", "user_id", A) === 1 && await count("affiliate_profiles", "user_id", A) === 1 && (await aff.listPayoutRequests("paid"))[0]?.email === "Deleted account");
+
   check("email normalization", safety.normalizeEmail("A.Li.Ce+x@GoogleMail.com") === "alice@gmail.com", safety.normalizeEmail("A.Li.Ce+x@GoogleMail.com"));
 
   client.close();

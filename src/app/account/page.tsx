@@ -171,6 +171,7 @@ function DeleteModal({ email, paid, onClose, onExport, onDeleted }: {
 
         <ul className="space-y-1.5 text-[13px] text-white/60 mb-4">
           <li>• All clips, uploads and exports are deleted from our storage.</li>
+          <li>• Affiliate earnings you haven&apos;t requested are lost. A payout already requested is still sent.</li>
           <li>• Scheduled posts are cancelled and connected accounts disconnected.</li>
           {paid && <li>• Your subscription is cancelled immediately (see the <Link href="/refunds" className="underline underline-offset-2">Refund Policy</Link>).</li>}
           <li>• Posts already published stay on those platforms.</li>

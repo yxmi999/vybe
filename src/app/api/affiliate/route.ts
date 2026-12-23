@@ -1,7 +1,7 @@
-import { NextResponse, type NextRequest } from "next/server";
+import { after, NextResponse, type NextRequest } from "next/server";
 import { getServerSession } from "@/lib/auth";
 import { isDesktop } from "@/lib/desktop";
-import { getAffiliateSummary, isPayoutMethod, requestPayout, setPayoutDetails } from "@/lib/affiliate";
+import { getAffiliateSummary, isPayoutMethod, notifyPayoutRequest, requestPayout, setPayoutDetails } from "@/lib/affiliate";
 import { recordSignals, requestCountry, savePayoutProfile } from "@/lib/affiliate-safety";
 import { rateLimit, tooManyRequests } from "@/lib/rate-limit";
 
@@ -55,6 +55,8 @@ export async function PUT(req: NextRequest) {
   if (body.method === "crypto" && !/^T[1-9A-HJ-NP-Za-km-z]{33}$/.test(details)) {
     return NextResponse.json({ error: "Enter a valid USDT TRC-20 address (starts with T, 34 characters)." }, { status: 400 });
   }
+  const limit = await rateLimit(`affiliate:payout:${g.session.userId}`, 20, 3600);
+  if (!limit.allowed) return tooManyRequests(limit.retryAfterSec);
   await setPayoutDetails(g.session.userId, body.method, details);
   return NextResponse.json({ ok: true });
 }
@@ -65,5 +67,6 @@ export async function POST(req: NextRequest) {
   await recordSignals(g.session.userId, req, "payout");
   const result = await requestPayout(g.session.userId, { requestCountry: requestCountry(req) });
   if (!result.ok) return NextResponse.json({ error: result.error }, { status: 400 });
+  after(() => notifyPayoutRequest(result.amountCents, req.nextUrl.origin));
   return NextResponse.json(result);
 }
