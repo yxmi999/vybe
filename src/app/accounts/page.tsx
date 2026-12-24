@@ -24,9 +24,8 @@ type Message = { tone: "ok" | "error"; text: string };
 const PLATFORMS: { id: string; name: string; what: string; comingSoon?: boolean }[] = [
   { id: "youtube", name: "YouTube", what: "Posts Shorts and videos" },
   { id: "instagram", name: "Instagram", what: "Posts Reels and photos" },
+  { id: "tiktok", name: "TikTok", what: "Posts videos or sends drafts" },
   { id: "twitter", name: "X (Twitter)", what: "Coming soon", comingSoon: true },
-  // Waiting on TikTok's app review — flip back once the Content Posting API is approved.
-  { id: "tiktok", name: "TikTok", what: "Coming soon", comingSoon: true },
 ];
 const connectUrl = (platform: string) => `/api/auth/${platform}`;
 const canConnect = (platform: string) => PLATFORMS.some((p) => p.id === platform && !p.comingSoon);
@@ -53,7 +52,12 @@ function connectProblem(platform: string, detail: string | null): string {
   if (detail && /access_denied|denied|cancel/i.test(detail)) return "The window was closed or access wasn't allowed, so nothing changed. Connect again when you're ready.";
   if (detail && /invalid_state|state_mismatch/i.test(detail)) return "That connect link expired. Click Connect to get a new one.";
   if (detail && /no YouTube channel|different Vybe account/i.test(detail)) return detail.replace(/^Error: /, "");
-  if (platform === "instagram") return matchMetaError(detail)?.fix ?? "Go through the setup guide, then try again.";
+  if (platform === "instagram") return matchMetaError(detail)?.fix ?? "Something went wrong on Instagram's side. Try again in a moment.";
+  if (platform === "tiktok" && detail) {
+    if (/posting permission/i.test(detail)) return "Vybe needs permission to post. Try again and leave every switch on.";
+    if (/configured|invalid_client|unauthorized_client|scope/i.test(detail)) return "TikTok isn't available right now. Please contact support.";
+    if (/invalid_grant|expired/i.test(detail)) return "The sign-in took too long. Try again.";
+  }
   return `${label(platform)} didn't complete the connection. Try again in a moment.`;
 }
 
@@ -103,7 +107,8 @@ export default function AccountsPage() {
       const map = Object.fromEntries((rows ?? []).map((r) => [r.accountId, r]));
       setStats(map);
       // Old or missing numbers update by themselves. This also checks that each connection still works.
-      if (list?.some((a) => a.status === "active" && !a.needsReconnect && isStale(map[a.id]))) void refreshStats(false);
+      // TikTok may never have numbers (they need an extra permission), so missing ones don't count.
+      if (list?.some((a) => a.status === "active" && !a.needsReconnect && isStale(map[a.id]) && (a.platform !== "tiktok" || map[a.id]))) void refreshStats(false);
     }, 0);
     const onFocus = () => { void load(); };
     window.addEventListener("focus", onFocus);
@@ -147,8 +152,8 @@ export default function AccountsPage() {
             <Banner tone="error" onClose={() => setResult(null)}>
               <span className="font-semibold">{label(result.platform)} wasn&apos;t connected.</span> {connectProblem(result.platform, result.detail)}
               <span className="mt-2 flex flex-wrap gap-2">
-                {result.platform === "instagram" && (
-                  <button type="button" onClick={() => setGuideOpen(true)} className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-white/[0.08] hover:bg-white/[0.14] text-xs font-semibold"><BookOpen size={12} /> Open the setup guide</button>
+                {result.platform === "instagram" && matchMetaError(result.detail)?.showSwitch && (
+                  <button type="button" onClick={() => setGuideOpen(true)} className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-white/[0.08] hover:bg-white/[0.14] text-xs font-semibold"><BookOpen size={12} /> How to switch</button>
                 )}
                 {canConnect(result.platform) && <a href={connectUrl(result.platform)} className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-white/[0.08] hover:bg-white/[0.14] text-xs font-semibold">Try again</a>}
               </span>
@@ -237,7 +242,7 @@ export default function AccountsPage() {
         )}
       </div>
       {guideOpen && (
-        <MetaConnectGuide authUrl={connectUrl("instagram")} errorDetail={result?.kind === "error" && result.platform === "instagram" ? result.detail : null} onClose={() => setGuideOpen(false)} />
+        <MetaConnectGuide authUrl={connectUrl("instagram")} showSwitch={result?.kind === "error" && result.platform === "instagram" && !!matchMetaError(result.detail)?.showSwitch} onClose={() => setGuideOpen(false)} />
       )}
     </div>
   );

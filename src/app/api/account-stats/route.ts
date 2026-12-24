@@ -6,7 +6,7 @@ import { getServerSession } from "@/lib/auth";
 import * as youtube from "@/lib/platforms/youtube";
 import * as instagram from "@/lib/platforms/instagram";
 import { getFreshInstagramToken, isInstagramRevoked } from "@/lib/instagram-account";
-import { getTiktokAccount } from "@/lib/tiktok-account";
+import { getTiktokAccount, isTiktokRevoked } from "@/lib/tiktok-account";
 import { metricsError } from "@/lib/post-metrics";
 import { getFreshTwitterToken, getFreshYoutubeToken, markConnectionDead } from "@/lib/account-tokens";
 import * as twitter from "@/lib/platforms/twitter";
@@ -84,7 +84,7 @@ export async function POST() {
         stats = await twitter.getUserStats(await getFreshTwitterToken(account));
       } else if (account.platform === "tiktok") {
         const tt = await getTiktokAccount(session.userId, account.id);
-        if (!tt) return;
+        if (!tt || !tiktok.canReadStats()) return;
         stats = await tiktok.getUserStats(tt.accessToken);
       } else {
         return; // unsupported platform — skip silently
@@ -92,7 +92,7 @@ export async function POST() {
 
       results.push(await upsertStat(account.id, stats));
     } catch (err) {
-      if (isInstagramRevoked(err)) await markConnectionDead(account).catch(() => {});
+      if (isInstagramRevoked(err) || isTiktokRevoked(err)) await markConnectionDead(account).catch(() => {});
       console.error(`[account-stats] ${account.platform} @${account.username}:`, err);
       errors.push({
         accountId: account.id,

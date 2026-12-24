@@ -1,75 +1,108 @@
 import axios from "axios";
+import crypto from "crypto";
 
 const BASE = "https://open.tiktokapis.com/v2";
 
+const TOKEN_URL = "https://open.tiktokapis.com/v2/oauth/token/";
+
+// Every scope here must be enabled for the app in the TikTok developer portal,
+// or TikTok rejects the login with a "scope" error. Override with
+// TIKTOK_SCOPES to match what the portal has approved.
+const scopes = () => (process.env.TIKTOK_SCOPES || "user.info.basic,video.publish,video.upload").split(",").map((s) => s.trim()).filter(Boolean);
+
+/** Follower counts need a scope the app may not have been approved for. */
+export const canReadStats = () => scopes().includes("user.info.stats");
+
+/** Posting permissions the person switched off on TikTok's consent screen. */
+export function missingPostingScopes(granted: string | undefined): string[] {
+  if (!granted) return [];
+  const has = granted.split(",").map((s) => s.trim());
+  return scopes().filter((s) => s.startsWith("video.") && !has.includes(s));
+}
+
+export const isConfigured = () => !!(process.env.TIKTOK_CLIENT_KEY && process.env.TIKTOK_CLIENT_SECRET && process.env.TIKTOK_REDIRECT_URI);
+
+/**
+ * TikTok has two kinds of login. A localhost redirect (dev, desktop app) uses
+ * the desktop one, which requires PKCE; an https redirect uses the web one,
+ * which doesn't have it.
+ */
+const usesPkce = () => /^https?:\/\/(localhost|127\.0\.0\.1)[:/]/.test(process.env.TIKTOK_REDIRECT_URI ?? "");
+
 export function getAuthUrl(state: string, codeVerifier: string) {
-  const csrfState = state;
   const params = new URLSearchParams({
     client_key: process.env.TIKTOK_CLIENT_KEY!,
     redirect_uri: process.env.TIKTOK_REDIRECT_URI!,
     response_type: "code",
-    // Every scope here must be enabled for the app (sandbox or production) in the
-    // TikTok developer portal, or TikTok rejects the login with a "scope" error.
-    // Override with TIKTOK_SCOPES to match what the portal has approved.
-    scope: process.env.TIKTOK_SCOPES || "user.info.basic,video.publish,video.upload",
-    state: csrfState,
-    code_challenge: codeVerifier,
-    code_challenge_method: "S256",
+    scope: scopes().join(","),
+    state,
+    ...(usesPkce()
+      // Hex, not the usual base64url: TikTok's own variant of S256.
+      ? { code_challenge: crypto.createHash("sha256").update(codeVerifier).digest("hex"), code_challenge_method: "S256" }
+      // Always show the consent screen, so a second account can be picked.
+      : { disable_auto_auth: "1" }),
   });
-  return `https://www.tiktok.com/v2/auth/authorize?${params}`;
+  return `https://www.tiktok.com/v2/auth/authorize/?${params}`;
 }
 
-export async function exchangeCode(code: string, codeVerifier: string) {
-  const res = await axios.post(
-    "https://open.tiktokapis.com/v2/oauth/token/",
-    new URLSearchParams({
+export type TikTokTokens = { access_token: string; refresh_token?: string; expires_in?: number; open_id?: string; scope?: string };
+
+/** The token endpoint can describe a failure in a normal response, so check the body too. */
+async function requestTokens(params: Record<string, string>): Promise<TikTokTokens> {
+  type Body = TikTokTokens & { error?: string; error_description?: string };
+  let body: Body | undefined;
+  try {
+    body = (await axios.post<Body>(TOKEN_URL, new URLSearchParams({
       client_key: process.env.TIKTOK_CLIENT_KEY!,
       client_secret: process.env.TIKTOK_CLIENT_SECRET!,
-      code,
-      grant_type: "authorization_code",
-      redirect_uri: process.env.TIKTOK_REDIRECT_URI!,
-      code_verifier: codeVerifier,
-    }),
-    { headers: { "Content-Type": "application/x-www-form-urlencoded" } }
-  );
-  return res.data;
+      ...params,
+    }), { headers: { "Content-Type": "application/x-www-form-urlencoded" } })).data;
+  } catch (err) {
+    if (!axios.isAxiosError(err) || typeof err.response?.data?.error !== "string") throw err;
+    body = err.response.data as Body;
+  }
+  if (body?.error) throw new Error(`${body.error}: ${body.error_description ?? "TikTok refused the request"}`);
+  if (!body?.access_token) throw new Error("TikTok didn't return an access token");
+  return body;
+}
+
+export function exchangeCode(code: string, codeVerifier: string) {
+  return requestTokens({
+    code,
+    grant_type: "authorization_code",
+    redirect_uri: process.env.TIKTOK_REDIRECT_URI!,
+    ...(usesPkce() ? { code_verifier: codeVerifier } : {}),
+  });
+}
+
+/** Refresh tokens are single-use: always store the new one that comes back. */
+export function refreshAccessToken(refreshToken: string) {
+  return requestTokens({ grant_type: "refresh_token", refresh_token: refreshToken });
 }
 
 export async function getProfile(accessToken: string) {
-  const res = await axios.get(`${BASE}/user/info/`, {
-    params: { fields: "open_id,union_id,avatar_url,display_name" },
+  const { user } = await call<{ user: { open_id: string; avatar_url?: string; display_name: string } }>(() => axios.get(`${BASE}/user/info/`, {
+    params: { fields: "open_id,avatar_url,display_name" },
     headers: { Authorization: `Bearer ${accessToken}` },
-  });
-  return res.data.data.user;
+  }));
+  // The basic profile has no @handle, but the posting info does. Fall back to
+  // the display name rather than fail the connection over it.
+  const creator = await queryCreatorInfo(accessToken).catch(() => null);
+  return { ...user, username: creator?.creator_username || user.display_name };
 }
 
 export async function getUserStats(accessToken: string) {
-  const res = await axios.get(`${BASE}/user/info/`, {
+  type Counts = { follower_count?: number; following_count?: number; likes_count?: number; video_count?: number };
+  const { user } = await call<{ user: Counts }>(() => axios.get(`${BASE}/user/info/`, {
     params: { fields: "follower_count,following_count,likes_count,video_count" },
     headers: { Authorization: `Bearer ${accessToken}` },
-  });
-  const user = res.data.data?.user ?? {};
+  }));
   return {
     followers: user.follower_count ?? 0,
     following: user.following_count ?? 0,
     posts: user.video_count ?? 0,
     views: user.likes_count ?? 0, // total likes received on all videos
   };
-}
-
-export async function refreshAccessToken(refreshToken: string) {
-  const res = await axios.post(
-    "https://open.tiktokapis.com/v2/oauth/token/",
-    new URLSearchParams({
-      client_key: process.env.TIKTOK_CLIENT_KEY!,
-      client_secret: process.env.TIKTOK_CLIENT_SECRET!,
-      grant_type: "refresh_token",
-      refresh_token: refreshToken,
-    }),
-    { headers: { "Content-Type": "application/x-www-form-urlencoded" } }
-  );
-  if (res.data.error) throw new Error(res.data.error_description || res.data.error);
-  return res.data as { access_token: string; refresh_token?: string; expires_in?: number };
 }
 
 /** Revoke Vybe's access to the TikTok account (used on disconnect). */

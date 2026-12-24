@@ -8,7 +8,7 @@ import * as tiktok from "./platforms/tiktok";
 import * as youtube from "./platforms/youtube";
 import { getFreshInstagramToken, instagramErrorMessage, isInstagramRevoked } from "./instagram-account";
 import { getFreshTwitterToken, getFreshYoutubeToken, markConnectionDead } from "./account-tokens";
-import { getTiktokAccount, tiktokErrorMessage } from "./tiktok-account";
+import { getTiktokAccount, isTiktokRevoked, tiktokErrorMessage } from "./tiktok-account";
 import { resolveToTempFile } from "./storage";
 import os from "os";
 import path from "path";
@@ -176,6 +176,7 @@ async function publishClaimed(post: PostRow, account: AccountRow) {
           const publishId = await tiktok.postVideo(tt.accessToken, await loadMedia(video), "inbox");
           metaPatch = { mode: "inbox", publishId };
         } catch (err) {
+          if (isTiktokRevoked(err)) await markConnectionDead(account);
           throw new Error(tiktokErrorMessage(err));
         }
       } else if (account.platform === "youtube") {

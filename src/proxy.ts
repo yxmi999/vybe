@@ -6,6 +6,9 @@ const PUBLIC_PREFIXES = [
   "/api/auth/logout",
   "/api/auth/oauth", // Google/GitHub/Discord sign-in start + callback (pre-session)
   "/api/auth/verify-email", // emailed link, may open on another device; /send checks the session itself
+  // Meta calls these itself when someone removes Vybe or asks for deletion; each verifies Meta's signature.
+  "/api/auth/instagram/deauthorize",
+  "/api/auth/instagram/data-deletion",
   "/api/init",
   "/api/clips/cleanup", // cron-triggered; guards itself with CRON_SECRET
   "/api/auto-pilot/run", // cron-triggered; guards itself with CRON_SECRET

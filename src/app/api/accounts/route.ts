@@ -4,6 +4,7 @@ import { accounts, autoPilots, autoResponses, posts, publicAccountColumns } from
 import { eq, and, ne, count, min } from "drizzle-orm";
 import { getServerSession } from "@/lib/auth";
 import * as tiktok from "@/lib/platforms/tiktok";
+import { getTiktokAccount } from "@/lib/tiktok-account";
 import { connectionState } from "@/lib/account-tokens";
 import { ensureAutoPilotColumns } from "@/lib/auto-pilot";
 import { parseTargets } from "@/lib/post-targets";
@@ -60,7 +61,8 @@ export async function DELETE(req: NextRequest) {
     .limit(1);
   if (!acct) return NextResponse.json({ error: "Not found" }, { status: 404 });
   if (acct.platform === "tiktok" && acct.accessToken) {
-    await tiktok.revokeAccess(acct.accessToken).catch((err) => console.error("[accounts] tiktok revoke failed:", err?.message));
+    // Refresh first: TikTok can't revoke with an expired token.
+    await getTiktokAccount(session.userId, id).then((t) => t && tiktok.revokeAccess(t.accessToken)).catch((err) => console.error("[accounts] tiktok revoke failed:", err?.message));
   }
   // Soft-delete keeps posts/analytics history, but the OAuth tokens are wiped so
   // Vybe can no longer act on the platform account. Reconnecting stores new ones.

@@ -80,6 +80,33 @@ async function main() {
   await fail(getFreshInstagramToken(a));
   check("Instagram access removed: asks for a reconnect", connectionState(await get(a.id)).needsReconnect);
 
+  // ── TikTok ──
+  const tiktok = await import("../src/lib/platforms/tiktok");
+  const { getTiktokAccount } = await import("../src/lib/tiktok-account");
+  const crypto = await import("crypto");
+  Object.assign(process.env, { TIKTOK_CLIENT_KEY: "k", TIKTOK_CLIENT_SECRET: "s", TIKTOK_SCOPES: "", TIKTOK_REDIRECT_URI: "https://vybe.example/api/auth/tiktok" });
+  const web = new URL(tiktok.getAuthUrl("st", "verifier")).searchParams;
+  check("TikTok web login: no PKCE, always asks which account", !web.has("code_challenge") && web.get("disable_auto_auth") === "1" && web.get("state") === "st", [...web]);
+  process.env.TIKTOK_REDIRECT_URI = "http://localhost:3000/api/auth/tiktok";
+  const local = new URL(tiktok.getAuthUrl("st", "verifier")).searchParams;
+  check("TikTok localhost login: hex SHA-256 challenge", local.get("code_challenge") === crypto.createHash("sha256").update("verifier").digest("hex"), [...local]);
+  check("a switched-off posting permission is noticed", tiktok.missingPostingScopes("user.info.basic,video.upload").join() === "video.publish"
+    && !tiktok.missingPostingScopes("user.info.basic,video.publish,video.upload").length);
+  answer = { status: 200, data: { error: "invalid_grant", error_description: "Code expired" } };
+  check("a refused TikTok code is an error even with status 200", /^invalid_grant: Code expired/.test(await fail(tiktok.exchangeCode("c", "v"))));
+  a = await add({ platform: "tiktok" });
+  const ttMsg = await fail(getTiktokAccount(1, a.id));
+  check("TikTok access expired: asks for a reconnect", /Reconnect TikTok/.test(ttMsg) && connectionState(await get(a.id)).needsReconnect, ttMsg);
+  a = await add({ platform: "tiktok" });
+  answer = { status: 503, data: {} };
+  await fail(getTiktokAccount(1, a.id));
+  check("a TikTok outage doesn't mark the connection dead", !connectionState(await get(a.id)).needsReconnect);
+  answer = { status: 200, data: { access_token: "new", refresh_token: "r2", expires_in: 7200 } };
+  const fresh = await getTiktokAccount(1, a.id);
+  check("TikTok token refreshes and stores the new refresh token", fresh?.accessToken === "new" && (await get(a.id)).refreshToken === "r2");
+  answer = { status: 200, data: { data: { user: { open_id: "o", display_name: "Cool Name" }, creator_username: "cool.name" }, error: { code: "ok" } } };
+  check("TikTok profile uses the real @handle", (await tiktok.getProfile("t")).username === "cool.name");
+
   // ── Paused and disconnected accounts never publish ──
   const paused = await add({ username: "@paused", isActive: false, tokenExpiry: now + 3600 });
   const gone = await add({ username: "gone", isActive: false, accessToken: "", refreshToken: null });

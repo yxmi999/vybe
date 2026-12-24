@@ -2,10 +2,11 @@ import { db } from "./db";
 import { accounts } from "./schema";
 import { and, eq } from "drizzle-orm";
 import * as tiktok from "./platforms/tiktok";
+import { getFreshTiktokToken } from "./account-tokens";
 
 /**
  * Load one of the user's TikTok accounts and return a usable access token,
- * refreshing it first if it expires within 5 minutes (TikTok tokens last 24h).
+ * refreshing it first if it is about to expire.
  */
 export async function getTiktokAccount(userId: number, accountId: number) {
   const [account] = await db
@@ -15,20 +16,11 @@ export async function getTiktokAccount(userId: number, accountId: number) {
     .limit(1);
   if (!account) return null;
 
-  const now = Math.floor(Date.now() / 1000);
-  if ((account.tokenExpiry ?? 0) - now > 300) return { account, accessToken: account.accessToken };
-
-  if (!account.refreshToken) {
-    throw new Error("Your TikTok connection expired. Reconnect TikTok on the Accounts page.");
-  }
-  const tokens = await tiktok.refreshAccessToken(account.refreshToken);
-  await db.update(accounts).set({
-    accessToken: tokens.access_token,
-    ...(tokens.refresh_token ? { refreshToken: tokens.refresh_token } : {}),
-    tokenExpiry: now + (tokens.expires_in ?? 86400),
-  }).where(eq(accounts.id, account.id));
-  return { account, accessToken: tokens.access_token };
+  return { account, accessToken: await getFreshTiktokToken(account) };
 }
+
+/** Vybe was removed in the TikTok app; only reconnecting helps. */
+export const isTiktokRevoked = (err: unknown) => err instanceof tiktok.TikTokApiError && err.code === "access_token_invalid";
 
 /** Human-readable text for TikTok's Content Posting API error codes. */
 export function tiktokErrorMessage(err: unknown): string {
@@ -40,10 +32,11 @@ export function tiktokErrorMessage(err: unknown): string {
       case "reached_active_user_cap":
         return "Vybe has hit TikTok's daily posting limit. Please try again later.";
       case "unaudited_client_can_only_post_to_private_accounts":
-        return "Until Vybe's TikTok app is approved, posts must be private (Only me), and the TikTok account must be set to private.";
+        return "TikTok only allows private posts from Vybe for now. Use “Send to TikTok drafts” and publish from the TikTok app instead.";
       case "privacy_level_option_mismatch":
         return "That privacy option isn't available for this account. Pick another one.";
       case "access_token_invalid":
+        return "TikTok stopped accepting this connection. Reconnect TikTok on the Accounts page.";
       case "scope_not_authorized":
         return "Your TikTok connection is missing permissions. Reconnect TikTok on the Accounts page.";
       default:
