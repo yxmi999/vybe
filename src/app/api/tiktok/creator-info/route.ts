@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { getServerSession } from "@/lib/auth";
-import { getTiktokAccount, tiktokErrorMessage } from "@/lib/tiktok-account";
+import { getTiktokAccount, isTiktokRevoked, tiktokErrorMessage } from "@/lib/tiktok-account";
+import { markConnectionDead } from "@/lib/account-tokens";
 import * as tiktok from "@/lib/platforms/tiktok";
 
 // Fetched every time the TikTok posting screen opens, as TikTok requires:
@@ -12,13 +13,15 @@ export async function GET(req: NextRequest) {
   const accountId = Number(req.nextUrl.searchParams.get("accountId"));
   if (!accountId) return NextResponse.json({ error: "accountId is required" }, { status: 400 });
 
+  let acct: Awaited<ReturnType<typeof getTiktokAccount>> = null;
   try {
-    const acct = await getTiktokAccount(session.userId, accountId);
+    acct = await getTiktokAccount(session.userId, accountId);
     if (!acct) return NextResponse.json({ error: "TikTok account not found" }, { status: 404 });
     const info = await tiktok.queryCreatorInfo(acct.accessToken);
     return NextResponse.json(info);
   } catch (err) {
     console.error("[tiktok creator-info]", err);
+    if (acct && isTiktokRevoked(err)) await markConnectionDead({ ...acct.account, accessToken: acct.accessToken }).catch(() => {});
     return NextResponse.json({ error: tiktokErrorMessage(err) }, { status: 400 });
   }
 }

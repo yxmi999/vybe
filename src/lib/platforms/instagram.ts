@@ -226,9 +226,11 @@ export async function getProfile(accessToken: string): Promise<InstagramProfile>
  */
 export function parseSignedRequest(signedRequest: string): { user_id: string; [k: string]: unknown } | null {
   const [sig, payload] = signedRequest.split(".", 2);
-  if (!sig || !payload) return null;
+  const secret = process.env.INSTAGRAM_CLIENT_SECRET;
+  // Without a secret anyone could produce a matching signature.
+  if (!sig || !payload || !secret) return null;
   const expected = crypto
-    .createHmac("sha256", process.env.INSTAGRAM_CLIENT_SECRET!)
+    .createHmac("sha256", secret)
     .update(payload)
     .digest();
   const given = Buffer.from(sig, "base64url");

@@ -5,6 +5,7 @@ import axios from "axios";
 import { and, eq, isNull } from "drizzle-orm";
 import { db } from "./db";
 import { accounts } from "./schema";
+import * as tiktok from "./platforms/tiktok";
 import * as twitter from "./platforms/twitter";
 import * as youtube from "./platforms/youtube";
 
@@ -67,4 +68,5 @@ async function freshToken(
 }
 
 export const getFreshYoutubeToken = (a: Account) => freshToken(a, "YouTube", youtube.refreshAccessToken, 3600);
+export const getFreshTiktokToken = (a: Account) => freshToken(a, "TikTok", tiktok.refreshAccessToken, 7200);
 export const getFreshTwitterToken = (a: Account) => freshToken(a, "X", twitter.refreshAccessToken, 7200);

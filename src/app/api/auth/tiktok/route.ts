@@ -3,7 +3,6 @@ import * as tiktokPlatform from "@/lib/platforms/tiktok";
 import { db } from "@/lib/db";
 import { accounts } from "@/lib/schema";
 import { eq, and } from "drizzle-orm";
-import { cookies } from "next/headers";
 import crypto from "crypto";
 import { getServerSession } from "@/lib/auth";
 import { encodeState, decodeState, stateOwnerMismatch, accountsRedirect, type OAuthClient } from "@/lib/oauth-state";
@@ -31,12 +30,16 @@ export async function GET(req: NextRequest) {
         : NextResponse.redirect(`${APP_URL}/login`);
     }
 
+    if (!tiktokPlatform.isConfigured()) {
+      const detail = "TikTok isn't configured on this server (TIKTOK_CLIENT_KEY / TIKTOK_CLIENT_SECRET / TIKTOK_REDIRECT_URI).";
+      return client === "mobile"
+        ? withCors(NextResponse.json({ error: detail }, { status: 503 }))
+        : NextResponse.redirect(accountsRedirect("web", APP_URL, `error=tiktok&detail=${encodeURIComponent(detail)}`));
+    }
+
     const state = crypto.randomUUID();
     const codeVerifier = crypto.randomBytes(32).toString("base64url");
     const url = tiktokPlatform.getAuthUrl(encodeState("tiktok", state, session.userId, client, codeVerifier), codeVerifier);
-
-    const cookieStore = await cookies();
-    cookieStore.set("tiktok_verifier", codeVerifier, { httpOnly: true, maxAge: 600, path: "/" });
 
     if (client === "mobile") return withCors(NextResponse.json({ url }));
     return NextResponse.redirect(url);
@@ -58,9 +61,11 @@ export async function GET(req: NextRequest) {
   }
 
   try {
-    const cookieStore = await cookies();
-    const codeVerifier = parsed.verifier ?? cookieStore.get("tiktok_verifier")?.value ?? "";
-    const tokens = await tiktokPlatform.exchangeCode(code, codeVerifier);
+    const tokens = await tiktokPlatform.exchangeCode(code, parsed.verifier ?? "");
+    // Without these every post would fail later, so say it now.
+    if (tiktokPlatform.missingPostingScopes(tokens.scope).length) {
+      return NextResponse.redirect(accountsRedirect(parsed.client, APP_URL, `error=tiktok&detail=${encodeURIComponent("Posting permission was switched off")}`));
+    }
     const profile = await tiktokPlatform.getProfile(tokens.access_token);
     const tokenExpiry = Math.floor(Date.now() / 1000) + (tokens.expires_in ?? 86400);
 
@@ -80,7 +85,7 @@ export async function GET(req: NextRequest) {
         refreshToken: tokens.refresh_token,
         tokenExpiry,
         isActive: true,
-        username: profile.display_name,
+        username: profile.username,
         displayName: profile.display_name,
         avatarUrl: profile.avatar_url,
       }).where(eq(accounts.id, existing[0].id));
@@ -88,7 +93,7 @@ export async function GET(req: NextRequest) {
       await db.insert(accounts).values({
         userId: parsed.userId,
         platform: "tiktok",
-        username: profile.display_name,
+        username: profile.username,
         displayName: profile.display_name,
         avatarUrl: profile.avatar_url,
         accessToken: tokens.access_token,
@@ -98,7 +103,7 @@ export async function GET(req: NextRequest) {
       });
     }
 
-    return NextResponse.redirect(accountsRedirect(parsed.client, APP_URL, `connected=tiktok&name=${encodeURIComponent(profile.display_name)}`));
+    return NextResponse.redirect(accountsRedirect(parsed.client, APP_URL, `connected=tiktok&name=${encodeURIComponent(profile.username)}`));
   } catch (err: unknown) {
     const detail = (err as { response?: { data?: unknown } })?.response?.data;
     console.error("[tiktok oauth] callback error:", detail ?? err);

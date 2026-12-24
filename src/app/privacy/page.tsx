@@ -90,7 +90,7 @@ const sections: LegalSection[] = [
           When you connect a TikTok account, you sign in on TikTok and approve the permissions Vybe asks for. We request only:
         </p>
         <Bullets items={[
-          <><Strong>Basic profile (user.info.basic):</Strong> your TikTok open ID, display name and avatar, so we can show which account is connected.</>,
+          <><Strong>Basic profile (user.info.basic):</Strong> your TikTok open ID, username, display name and avatar, so we can show which account is connected.</>,
           <><Strong>Video upload (video.upload):</Strong> to send a clip to your TikTok inbox as a draft when you choose &ldquo;Send to TikTok drafts&rdquo;.</>,
           <><Strong>Direct post (video.publish):</Strong> to publish a clip when you click &ldquo;Post to TikTok&rdquo;, using the caption, privacy, interaction and disclosure settings you choose on that screen.</>,
         ]} />
